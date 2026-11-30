@@ -71,6 +71,7 @@ struct _subcallAccount
     uint64_t inTicks;                    /* Instructions executed when the call was made */
     uint64_t inVisits;                   /* Source line visits when the call was made */
     uint64_t inCycles;                   /* Cycles when the call was made */
+    bool exception;                      /* An exception being taken, not a call */
 };
 
 
@@ -349,7 +350,9 @@ static void _timelineCall( struct RunTime *r, struct _subcallAccount *a )
         return;
     }
 
-    if ( ( dur < r->options->timelineMin ) || ( r->timelineEvents >= TIMELINE_MAX_EVENTS ) )
+    /* -G leaves out short calls. Exception handlers are kept however short they are: there are few */
+    /* of them next to the calls, and when an interrupt came is what a timeline is looked at for.   */
+    if ( ( ( dur < r->options->timelineMin ) && ( !a->exception ) ) || ( r->timelineEvents >= TIMELINE_MAX_EVENTS ) )
     {
         r->timelineSkipped++;
         return;
@@ -472,6 +475,7 @@ static void _callEvent( struct RunTime *r, uint32_t retAddr, uint32_t to, struct
     r->substack[r->substacklen].inTicks     = r->instExecuted;
     r->substack[r->substacklen].inVisits    = r->lineVisits;
     r->substack[r->substacklen].inCycles    = r->cyclesExecuted;
+    r->substack[r->substacklen].exception   = ( from == NULL );
 
     /* Find a record for this source/dest pair */
     if ( ( from ) && ( from->callRec ) && ( from->callDst == to ) )
@@ -1463,7 +1467,8 @@ static void _printHelp( const char *const progName )
     genericsFPrintf( stderr, "    -g, --timeline-file: <Filename> timeline of function calls and exceptions (Chrome trace JSON," EOL );
     genericsFPrintf( stderr, "                        for ui.perfetto.dev or chrome://tracing). Time is in instructions," EOL );
     genericsFPrintf( stderr, "                        or in cycles with cycle accurate trace" EOL );
-    genericsFPrintf( stderr, "    -G, --timeline-min: <Count> leave calls shorter than this out of the timeline (default 0)" EOL );
+    genericsFPrintf( stderr, "    -G, --timeline-min: <Count> leave calls shorter than this out of the timeline (default 0);" EOL
+                     "                        exception handlers are always kept" EOL );
     genericsFPrintf( stderr, "    -I, --interval:     <Interval> Time to capture (in ms, default %d), 0 = until CTRL-C" EOL, DEFAULT_DURATION_MS );
     genericsFPrintf( stderr, "    -l, --live:         <Interval> Live mode: capture until CTRL-C (or for -I), rewriting the coverage" EOL );
     genericsFPrintf( stderr, "                        file and reporting progress every <Interval> ms" EOL );
