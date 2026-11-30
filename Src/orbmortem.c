@@ -39,6 +39,8 @@ const char *protString[] = {"OFLOW", "ETM", NULL};
 #define DEFAULT_PM_BUFLEN_K (32)        /* Default size of the Postmortem buffer */
 #define DEFAULT_WINDOW_K    (256)       /* Default amount of the buffer decoded at a time */
 #define MAX_PM_BUFLEN_K     (2097151)   /* Largest buffer whose length in bytes fits an int */
+#define WINDOW_MAX_LINES    (4000000)   /* A window is made shorter when it would decode into more lines than this */
+#define WINDOW_MIN_BYTES    (1024)      /* ...but not shorter than this: the trace unit repeats its A-sync about this often */
 #define WINDOWS_KEPT_EACH_SIDE (2)      /* Decoded windows kept before and after the cursor's one */
 #define ISYNC_SEARCH_BYTES  (65536)     /* How far after an A-sync to look for the first I-sync */
 #define MAX_TAGS            (10)        /* How many tags we will allow */
@@ -142,6 +144,8 @@ struct RunTime
     int wFirst;
     int wLast;
 
+    int32_t lineCap;                    /* Decoding stops when it has made more lines than this (0: no limit) */
+    int64_t lastSpan;                   /* Length in bytes of the window that was made last (0: none yet) */
     bool noAddrYet;                     /* ETM4: this decode has not had its first address packet yet */
     bool quietHead;                     /* ...and it does not start at the start of the buffer */
     struct sioline *opText;             /* Text of the output buffer */
@@ -268,7 +272,8 @@ static void _printHelp( const char *const progName )
     genericsFPrintf( stderr, "    -v, --verbose:      <level> Verbose mode 0(errors)..3(debug)" EOL );
     genericsFPrintf( stderr, "    -x, --hold-at:      <function | 0xaddress> Hold as soon as the trace reaches this function" EOL );
     genericsFPrintf( stderr, "                        (or address). Release with H to wait for the next time." EOL );
-    genericsFPrintf( stderr, "    -W, --window:       <Length> Decode this much of the buffer at a time, in KBytes (Default %d KBytes)." EOL, DEFAULT_WINDOW_K );
+    genericsFPrintf( stderr, "    -W, --window:       <Length> Decode at most this much of the buffer at a time, in KBytes (Default %d KBytes;" EOL
+                     "                        less where the trace decodes into very many lines)." EOL, DEFAULT_WINDOW_K );
     genericsFPrintf( stderr, "                        Up, PgUp or Home at the top of the display decodes the next part back." EOL );
     genericsFPrintf( stderr, "    -V, --version:      Print version and exit" EOL );
     genericsFPrintf( stderr, EOL "(Legacy protocol will connect one port higher than that set in -s)" EOL );
@@ -1690,7 +1695,25 @@ static void _pumpRange( struct RunTime *r, int64_t from, int64_t to )
     while ( n > 0 )
     {
         int64_t part = ( n < r->options->buflen - i ) ? n : r->options->buflen - i;
-        TRACEDecoderPump( &r->i, &r->pmBuffer[i], ( int )part, _traceCB, r );
+
+        if ( !r->lineCap )
+        {
+            TRACEDecoderPump( &r->i, &r->pmBuffer[i], ( int )part, _traceCB, r );
+        }
+        else
+        {
+            /* Only counting lines: in pieces, to stop soon after there are too many */
+            for ( int64_t o = 0; ( o < part ) && ( r->numLines <= r->lineCap ); o += 256 )
+            {
+                TRACEDecoderPump( &r->i, &r->pmBuffer[i + o], ( int )( ( part - o < 256 ) ? part - o : 256 ), _traceCB, r );
+            }
+
+            if ( r->numLines > r->lineCap )
+            {
+                return;
+            }
+        }
+
         n -= part;
         i = 0;
     }
@@ -1817,6 +1840,90 @@ static int64_t _isyncEnd( struct RunTime *r, int64_t from )
     }
 
     return from;
+}
+// ====================================================================================================
+static int32_t _linesCapped( struct RunTime *r, int64_t from, int64_t to, int32_t cap )
+
+/* Number of lines that buffer offsets [from, to) decode into; counting stops soon after cap */
+
+{
+    struct sioline *keep = r->opText;
+    int32_t keepLines = r->numLines;
+    int32_t keepAlloc = r->opTextAlloc;
+
+    r->opText = NULL;
+    r->numLines = 0;
+    r->opTextAlloc = 0;
+    r->lineCap = cap;
+    _decodeRange( r, from, to );
+    r->lineCap = 0;
+
+    int32_t n = r->numLines;
+
+    for ( int32_t i = 0; i < n; i++ )
+    {
+        if ( !r->opText[i].isRef )
+        {
+            free( r->opText[i].buffer );
+        }
+    }
+
+    free( r->opText );
+    r->opText = keep;
+    r->numLines = keepLines;
+    r->opTextAlloc = keepAlloc;
+    return n;
+}
+// ====================================================================================================
+static int64_t _fitStart( struct RunTime *r, int64_t end, int64_t to, int64_t floor )
+
+/* Where a window that ends at end (and is decoded up to to) starts: at an A-sync up to the  */
+/* window length (-W) in front of end, or at floor. The number of lines a byte of trace     */
+/* decodes into differs widely: about 10 where every branch has its own address, about 1000 */
+/* in a loop that the trace unit packs into 24 branches a byte. A window of a fixed length  */
+/* was then hundreds of millions of lines, and took minutes and gigabytes. So the window is */
+/* made shorter until it decodes into no more than WINDOW_MAX_LINES lines. It starts from   */
+/* four times the length of the last window, as the trace next to it is mostly alike.       */
+
+{
+    int64_t span = r->options->window;
+    int64_t prev = -2;
+
+    if ( end <= floor )
+    {
+        return floor;
+    }
+
+    if ( ( r->lastSpan ) && ( r->lastSpan * 4 < span ) )
+    {
+        span = r->lastSpan * 4;
+    }
+
+    while ( true )
+    {
+        int64_t start = ( end - floor > span ) ? _syncAtOrBefore( r, end - span ) : floor;
+
+        if ( start < floor )
+        {
+            start = floor;
+        }
+
+        /* Short enough, cannot be made shorter, or few enough lines: this is it */
+        if ( ( end - start <= 2 * WINDOW_MIN_BYTES ) || ( start == prev ) ||
+                ( _linesCapped( r, start, to, WINDOW_MAX_LINES ) <= WINDOW_MAX_LINES ) )
+        {
+            r->lastSpan = ( end - start > WINDOW_MIN_BYTES ) ? end - start : WINDOW_MIN_BYTES;
+            return start;
+        }
+
+        prev = start;
+        span = ( end - start ) / 4;
+
+        if ( span < WINDOW_MIN_BYTES )
+        {
+            span = WINDOW_MIN_BYTES;
+        }
+    }
 }
 // ====================================================================================================
 static int64_t _windowEnd( struct RunTime *r, int k )
@@ -2106,14 +2213,10 @@ static bool _dumpBuffer( struct RunTime *r )
     }
 
     /* MTB has no sync points to start decoding at, so it is always decoded whole */
-    if ( ( r->options->traceProt != TRACE_PROT_MTB ) && ( len > r->options->window ) )
+    if ( r->options->traceProt != TRACE_PROT_MTB )
     {
-        start = _syncAtOrBefore( r, len - r->options->window );
-
-        if ( start < 0 )
-        {
-            start = ( r->packetStart >= 0 ) ? r->packetStart : 0;
-        }
+        r->lastSpan = 0;
+        start = _fitStart( r, len, len, ( r->packetStart >= 0 ) ? r->packetStart : 0 );
     }
 
     _decodeRange( r, start, len );
@@ -2165,12 +2268,7 @@ static void _windowStep( struct RunTime *r, bool earlier )
         {
             /* A new window in front of all the known ones */
             int64_t b0 = r->wBound[0];
-            int64_t from = ( b0 > r->options->window ) ? _syncAtOrBefore( r, b0 - r->options->window ) : 0;
-
-            if ( from < 0 )
-            {
-                from = 0;
-            }
+            int64_t from = _fitStart( r, b0, _isyncEnd( r, b0 ), 0 );
 
             if ( from >= b0 )
             {
