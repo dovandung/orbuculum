@@ -1188,13 +1188,15 @@ static void _reportNonflowEvents( struct RunTime *r )
 
     if ( TRACEStateChanged( &r->i, EV_CH_TRACESTART ) )
     {
-        if ( !r->traceRunning )
+        if ( ( !r->traceRunning ) && ( ( r->options->traceProt != TRACE_PROT_ETM4 ) || ( r->noAddrYet ) ) )
         {
             _appendRefToOPBuffer( r, NULL, r->op.currentLine, LT_EVENT, "========== TRACE START EVENT ==========" );
             r->traceRunning = true;
         }
         else if ( r->options->traceProt == TRACE_PROT_ETM4 )
         {
+            r->traceRunning = true;
+
             /* A trace on packet in a running stream: the trace unit lost or left out what came before it */
             /* (its buffer overflowed, or the CPU was halted), so the lines do not follow on from there.  */
             _appendRefToOPBuffer( r, NULL, r->op.currentLine, LT_EVENT, "========== TRACE RESTARTS HERE (not continuous with the lines above) ==========" );
