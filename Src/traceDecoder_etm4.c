@@ -247,8 +247,13 @@ static bool _pumpAction( struct TRACEDecoderEngine *e, struct TRACECPUState *cpu
     if ( ( j->asyncCount == 11 ) && ( c == 0x80 ) )
     {
         DEBUG( "A-Sync Accumulation complete" EOL );
+
+        /* The trace unit repeats the A-sync in a running stream (TRCSYNCPR), and its trace info packet need not */
+        /* be the next thing: an atom can sit between the two. A decoder that is already synchronised therefore */
+        /* just carries on. Only one that was not has to wait for the trace info. (Waiting in both cases threw  */
+        /* such an atom away, and the atoms after it were then applied one branch too early.)                   */
+        newState = ( ( j->rxedISYNC ) && ( j->p != TRACE_UNSYNCED ) && ( j->p != TRACE_WAIT_INFO ) ) ? TRACE_IDLE : TRACE_WAIT_INFO;
         j->rxedISYNC = true;
-        newState = TRACE_WAIT_INFO;
     }
     else
     {
@@ -426,9 +431,10 @@ static bool _pumpAction( struct TRACEDecoderEngine *e, struct TRACECPUState *cpu
                             cpu->natoms = 0;
                         }
 
-                        char construct[30];
-                        sprintf( construct, "Atom Format 6 [%%ld %%%" PRId64 "b]", cpu->instCount );
-                        DEBUG( construct, cpu->instCount, cpu->disposition );
+                        /* (A format string was built here with the instruction count as a field width, in a */
+                        /* buffer of 30 characters: past ten million instructions it wrote beyond the buffer,  */
+                        /* for every packet of this kind.)                                                     */
+                        DEBUG( "Atom Format 6 [%d E, %d N]", ( int )cpu->eatoms, ( int )cpu->natoms );
 
                         if ( cpu->addr != ADDRESS_UNKNOWN )
                         {
