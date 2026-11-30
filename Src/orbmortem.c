@@ -181,6 +181,8 @@ struct RunTime
     bool     gotData;                   /* Something has been received since the start */
     bool     runMarked;                 /* ETM4 with -r: the buffer still holds trace from before the last stop... */
     uint64_t runStartTotal;             /* ...which ended at this count of received bytes */
+    bool     prevRunValid;              /* The run before that one is known as well... */
+    uint64_t prevRunStartTotal;         /* ...and began at this count */
     int64_t  markOff;                   /* Buffer offset where the run that is shown begins; trace before it is only decoded (0: none) */
 
     struct SIOInstance *sio;            /* Our screen IO instance for managed I/O */
@@ -2217,6 +2219,57 @@ static bool _dumpBuffer( struct RunTime *r )
     {
         uint64_t runBytes = r->newTotalBytes - r->runStartTotal;
 
+        /* A run begins when trace comes back after a stop, which is taken from when the bytes arrive. */
+        /* The end of a step can arrive late, though: the trace port, or the ETM itself, keeps the     */
+        /* last bytes until a debugger script flushes them (Support/orbtrace_gdb.py), by which time    */
+        /* the step has been shown. Those bytes are not a run of their own. A run that the debugger    */
+        /* started begins with a trace on packet; one that does not is the rest of the run before it.  */
+        if ( ( r->prevRunValid ) && ( runBytes < ( uint64_t )len ) && ( r->newTotalBytes - r->prevRunStartTotal < ( uint64_t )len ) )
+        {
+            int64_t mark = len - ( int64_t )runBytes;
+            int64_t s = _syncAtOrBefore( r, mark );
+
+            if ( s >= 0 )
+            {
+                struct sioline *keep = r->opText;
+                int32_t keepLines = r->numLines;
+                int32_t keepAlloc = r->opTextAlloc;
+
+                r->opText = NULL;
+                r->numLines = 0;
+                r->opTextAlloc = 0;
+                r->markOff = mark;
+                r->lineCap = 1;             /* The first line is all that is wanted */
+                _decodeRange( r, s, len );
+                r->lineCap = 0;
+                r->markOff = 0;
+
+                bool startsWithTraceOn = ( r->numLines > 0 ) && ( r->opText[0].lt == LT_EVENT ) &&
+                                         ( !strncmp( r->opText[0].buffer, "========== TRACE ", 17 ) );
+
+                for ( int32_t i = 0; i < r->numLines; i++ )
+                {
+                    if ( !r->opText[i].isRef )
+                    {
+                        free( r->opText[i].buffer );
+                    }
+                }
+
+                free( r->opText );
+                r->opText = keep;
+                r->numLines = keepLines;
+                r->opTextAlloc = keepAlloc;
+
+                if ( !startsWithTraceOn )
+                {
+                    r->runStartTotal = r->prevRunStartTotal;
+                    runBytes = r->newTotalBytes - r->runStartTotal;
+                }
+            }
+        }
+
+        r->prevRunValid = false;
+
         if ( runBytes < ( uint64_t )len )
         {
             int64_t mark = len - ( int64_t )runBytes;
@@ -2894,6 +2947,8 @@ int main( int argc, char *argv[] )
                     {
                         /* ETM4 needs the earlier trace to make sense of a short run: keep it, and note */
                         /* where the new run starts, so that only that run is shown (_dumpBuffer)        */
+                        _r.prevRunValid = _r.runMarked;
+                        _r.prevRunStartTotal = _r.runStartTotal;
                         _r.runStartTotal = _r.newTotalBytes;
                         _r.runMarked = true;
                     }
@@ -2967,6 +3022,7 @@ int main( int argc, char *argv[] )
                             _r.wp = _r.rp = 0;
                             _r.afterPause = false;      /* Released by hand: the trace may be in full flow */
                             _r.runMarked = false;
+                            _r.prevRunValid = false;
 
                             if ( _r.options->holdAt )
                             {
