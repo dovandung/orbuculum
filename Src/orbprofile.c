@@ -214,6 +214,8 @@ struct RunTime
     int histHead;
     int histCount;
     uint64_t traceFaults;                       /* Times execution ran from one function straight into the next */
+    uint64_t traceRestarts;                     /* ETM4: times the trace unit restarted the trace (it left something out before) */
+    bool etm4Started;                           /* ETM4: the first trace on packet has been seen */
     struct traceFault fault[FAULTS_KEPT];       /* The first of them */
     volatile bool faultStop;                    /* -X: one was found, the receiving thread is to stop and dump */
     uint64_t faultAtDecoded;                    /* Trace given to the decoder before the block with the first one */
@@ -1191,6 +1193,27 @@ static void _etm4CB( struct RunTime *r, struct TRACECPUState *cpu )
 /* to a branch, and addresses come after the branch they belong to, so nothing is deferred.       */
 
 {
+    if ( _changed( cpu, EV_CH_TRACESTART ) )
+    {
+        if ( r->etm4Started )
+        {
+            /* A trace on packet in a running stream: the trace unit left something out before it (its */
+            /* buffer overflowed, or the CPU was halted). What was waiting for an address belongs to   */
+            /* the lost part: an indirect call there would be resolved to the address the trace starts */
+            /* again at, and count as a call that never returns. The calls that were open can no       */
+            /* longer be matched to their returns either.                                              */
+            r->traceRestarts++;
+            r->op.workingAddr = NO_DESTADDRESS;
+            r->op.etm4Pending = false;
+            r->op.etm4ExPending = false;
+            r->op.etm4ExReturn = false;
+            _timelineCloseOpenCalls( r );
+            r->substacklen = 0;
+        }
+
+        r->etm4Started = true;
+    }
+
     if ( _changed( cpu, EV_CH_EXRETURN ) )
     {
         r->op.etm4ExReturn = true;
@@ -2110,6 +2133,11 @@ static void _dropDump( struct RunTime *r, struct dataBlock *rxBlock, bool fault 
     fprintf( f, "Decoder thread    : %.1f s of processor time, %.1f s of it writing live results\n", r->decodeCpuMs / 1000.0, r->liveMs / 1000.0 );
     fprintf( f, "Current block     : the decoder has been on it for %u ms\n\n", ( ( int32_t )( now - r->blockStartMs ) > 0 ) ? now - r->blockStartMs : 0 );
 
+    if ( r->traceRestarts )
+    {
+        fprintf( f, "Trace restarts    : %" PRIu64 " (the trace unit left trace out before each: counts are low by what ran there)\n", r->traceRestarts );
+    }
+
     if ( r->traceFaults )
     {
         char w2[512];
@@ -2316,6 +2344,11 @@ static void _liveUpdate( struct RunTime *r )
     if ( r->traceFaults )
     {
         genericsFPrintf( stderr, "  FAULTS %" PRIu64, r->traceFaults );
+    }
+
+    if ( r->traceRestarts )
+    {
+        genericsFPrintf( stderr, "  restarts %" PRIu64, r->traceRestarts );
     }
 
     genericsFPrintf( stderr, "   " );
@@ -2773,6 +2806,11 @@ int main( int argc, char *argv[] )
     if ( _lostInstructions )
     {
         genericsReport( V_INFO, "%" PRIu64 " instructions skipped where the trace position was not known" EOL, _lostInstructions );
+    }
+
+    if ( _r.traceRestarts )
+    {
+        genericsReport( V_WARN, "The trace restarted %" PRIu64 " times: the trace unit left trace out (overflow or halt), so counts are low by what ran there" EOL, _r.traceRestarts );
     }
 
     if ( _r.cyclesExecuted )
