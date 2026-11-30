@@ -2412,7 +2412,11 @@ int main( int argc, char *argv[] )
         }
         else
         {
-            while ( 1 )
+            /* Keep trying until the hub is there, but not for ever: Ctrl+C has to end this too (it */
+            /* did not, so orbprofile could not be stopped while there was nothing to connect to)   */
+            stream = NULL;
+
+            while ( !_r.ending )
             {
                 stream = streamCreateSocket( _r.options->server, _r.options->port );
 
@@ -2422,7 +2426,16 @@ int main( int argc, char *argv[] )
                 }
 
                 perror( "Could not connect" );
-                usleep( 1000000 );
+
+                for ( int t = 0; ( t < 10 ) && ( !_r.ending ); t++ )
+                {
+                    usleep( 100000 );
+                }
+            }
+
+            if ( !stream )
+            {
+                break;
             }
         }
 
