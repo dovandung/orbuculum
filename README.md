@@ -842,7 +842,7 @@ for a capture that began after a pause in the trace (as every stop and step does
 so a piece from the middle of a run is never guessed at. A parallel
 trace port keeps an unfinished 16-byte frame until more data arrive, though, so the trace of a step of
 one or two instructions, and the last bytes before any stop, would stay in the target. `orbtrace_gdb.py`
-therefore writes one word each to ITM channels 29 to 31 at every stop, which completes the frame
+therefore writes one word each to ITM channels 27 to 31 at every stop, which completes the frame
 (`set orbtrace-flush off` to stop that; nothing is written while the ITM is off).
 
 With ETM4 (`-P ETM4 -r`) stepping works in another way: the buffer is kept across the stops, decoding starts at

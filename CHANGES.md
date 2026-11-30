@@ -1,4 +1,5 @@
 Version 2.3.0 In progress
+* Support/orbtrace_gdb.py: the ITM filler written at every stop is 25 bytes on channels 27 to 31 (it was 15 on 29 to 31, which could leave the last bytes of a step in the trace port, so orbmortem was a step behind)
 * Support/orbtrace_gdb.py: at every stop the trace port and a trace buffer in front of it (STM32H7) get a manual flush before the ITM filler; the ETM of a Cortex-M7 kept the last bytes of every step (the address it halted at) until the next one, so orbmortem was a step behind
 * orbmortem: ended with a division by zero when a stop gave exactly one line (a single step with ETM4)
 * orbprofile, ETM4: a trace restart ends the open calls and is counted; an indirect call lost in the gap was resolved to the restart address and never returned, so the timeline nested ever deeper and the call graph had calls that never happened

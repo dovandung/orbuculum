@@ -18,7 +18,7 @@ halts the CPU. This script reads the file.
 The end of the trace at a stop: a parallel trace port sends frames of 16 bytes and keeps an
 unfinished one until more data arrive, so the last few bytes before a stop stay in the chip, and
 a step over one source line may send nothing at all. At every stop this script therefore writes
-one word each to ITM channels 29, 30 and 31 through the debugger; they fill the frame and the
+one word each to ITM channels 27 to 31 through the debugger; they fill the frame and the
 waiting trace comes out. Nothing is done when the ITM is off. The words appear on those channels only.
 
 A trace source can hold bytes back as well: the ETM of a Cortex-M7 kept the last four or five of
@@ -61,7 +61,7 @@ _journal = _Journal()
 _flush = _Flush()
 
 _ITM_STIM, _ITM_TER, _ITM_TCR, _ITM_LAR = 0xE0000000, 0xE0000E00, 0xE0000E80, 0xE0000FB0
-_FLUSH_FIRST, _FLUSH_COUNT = 29, 3              # ITM channels 29..31: one word each, 15 bytes in all
+_FLUSH_FIRST, _FLUSH_COUNT = 27, 5              # ITM channels 27..31: one word each, 25 bytes in all
 _FLUSH_MASK = ((1 << _FLUSH_COUNT) - 1) << _FLUSH_FIRST
 
 # CoreSight parts that take a manual flush (bit 6 of the register at 0x304): where they can be,
@@ -77,8 +77,12 @@ _parts = {"found": None}                        # (register, value) to write for
 def _push_trace_out():
     """Complete the trace port's unfinished frame with ITM filler (see the top of this file).
 
-    A frame holds 15 bytes and the unfinished one has at least one in it, so 15 bytes of filler
-    always complete it. They go out as one write over three channels, and the channel enables are
+    A frame holds 15 bytes, but a change of trace source inside it takes one of them, and the end
+    of the trace can be the first byte of a frame with the filler left from the stop before it
+    in front. 15 bytes of filler (three channels) were then a few short: the last bytes of a step,
+    the address the CPU halted at, stayed in the chip until the next step, and orbmortem was one
+    step behind. 25 bytes complete the frame in every case.
+    They go out as one write over five channels, and the channel enables are
     only looked at, not written, once they are set: two accesses to the target per stop, because
     each one costs a few milliseconds through a debug probe and stepping should stay quick.
     """
