@@ -846,8 +846,10 @@ therefore writes one word each to ITM channels 27 to 31 at every stop, which com
 (`set orbtrace-flush off` to stop that; nothing is written while the ITM is off).
 
 With ETM4 (`-P ETM4 -r`) stepping works in another way: the buffer is kept across the stops, decoding starts at
-the last A-sync before the step, and only the lines of the step are shown ("Decoded this run"). Without the gdb
-script (in Keil, say) the display is one instruction behind, as nothing completes the last frame.
+the last A-sync before the step, and only the lines of the step are shown ("Decoded this run"), ending with
+`Halted by the debugger at 0x...: function, line N (not run yet)`: the address the debugger shows. Bytes of a step
+that arrive after it was shown are joined to it. Without the gdb script (in Keil, say) the display is one
+instruction behind, as nothing completes the last frame.
 
 **Large buffers.** The buffer (`-b`) is decoded a part at a time. How many display lines a byte of trace becomes
 differs widely, from about 10 where every branch carries its address to about 1000 in a tight loop that ETM4 packs
@@ -894,7 +896,7 @@ The command line options are;
 
  `-g, --timeline-file [Filename]`: Timeline of function calls and exceptions, as Chrome trace JSON
 
- `-G, --timeline-min [Count]`: Leave calls shorter than this out of the timeline (default 0)
+ `-G, --timeline-min [Count]`: Leave calls shorter than this out of the timeline (default 0). Exception handlers are always kept.
 
  `-I, --interval [Interval]`: Time to capture, in ms (default 1000). 0 = until CTRL-C.
 
@@ -969,6 +971,7 @@ Things to know;
 * If the ETM overflows, executed code is missing from the trace and can show as not run. For exact coverage
   let the ETM stall the CPU instead (`startETM 0 1`).
 * Instructions made conditional by an `IT` block are not counted as branches.
+* With ETM4 every restart of the trace after the trace unit left something out is counted (`restarts N` on the live line and at the end): counts are low by what ran there, and the open calls in the timeline and call graph end at each one.
 * ETM4 has been run on one Cortex-M7 (STM32H750, 480 MHz, about 40 MB/s of trace); the return stack must be off, as the decoder keeps none.
 * On Windows, source paths in the coverage file are `D:/...`. For `genhtml` under WSL convert them first:
   `sed -i 's#^SF:D:#SF:/mnt/d#' coverage.info`.
