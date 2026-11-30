@@ -147,6 +147,7 @@ struct RunTime
     int wFirst;
     int wLast;
 
+    bool noStore;                       /* Decoding only to bring the decoder up to date: no lines are kept */
     int32_t lineCap;                    /* Decoding stops when it has made more lines than this (0: no limit) */
     int64_t lastSpan;                   /* Length in bytes of the window that was made last (0: none yet) */
     int32_t lastLines;                  /* ...and its number of lines */
@@ -1137,6 +1138,11 @@ static void _appendToOPBuffer( struct RunTime *r, void *dat, int32_t lineno, enu
     va_list va;
     char *p;
 
+    if ( r->noStore )
+    {
+        return;
+    }
+
     va_start( va, fmt );
     vsnprintf( construct, SCRATCH_STRING_LEN, fmt, va );
     va_end( va );
@@ -1162,6 +1168,11 @@ static void _appendRefToOPBuffer( struct RunTime *r, void *dat, int32_t lineno, 
 /* Add line to output buffer, as a reference (which don't be free'd later) */
 
 {
+    if ( r->noStore )
+    {
+        return;
+    }
+
     _opTextGrow( r );
 
     /* This line removes the 'const', but we know to not mess with this line */
@@ -1766,18 +1777,14 @@ static void _decodeRange( struct RunTime *r, int64_t from, int64_t to )
         /* The trace in front of the mark belongs to earlier runs. It is decoded, because the decoder */
         /* needs it (ETM4 gives only the low bits of an address after a stop; the rest comes from     */
         /* what was sent before), but its lines are not kept.                                         */
-        int32_t n0 = r->numLines;
+        /* (They are not stored at all, and not counted against the limit on the lines of a window:   */
+        /* stopping there would leave the decoder without the addresses it was run for.)              */
+        int32_t cap = r->lineCap;
+        r->lineCap = 0;
+        r->noStore = true;
         _pumpRange( r, from, r->markOff );
-
-        for ( int32_t l = n0; l < r->numLines; l++ )
-        {
-            if ( !r->opText[l].isRef )
-            {
-                free( r->opText[l].buffer );
-            }
-        }
-
-        r->numLines = n0;
+        r->noStore = false;
+        r->lineCap = cap;
         r->op.currentLine = NO_LINE;
         r->op.currentFileindex = NO_FILE;
         r->op.currentFunctionptr = NULL;
