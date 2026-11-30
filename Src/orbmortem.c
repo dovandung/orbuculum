@@ -1340,8 +1340,19 @@ static void _exceptionLine( struct RunTime *r, struct TRACECPUState *cpu, symbol
 {
     if ( cpu->exception == ETM4_EX_DEBUG_HALT )
     {
-        /* Not a call of a handler: nothing is going to return to here */
-        _appendToOPBuffer( r, NULL, r->op.currentLine, LT_EVENT, "========== Halted by the debugger at 0x%08x ==========", retAddr );
+        /* Not a call of a handler: nothing is going to return to here. It is where the debugger shows */
+        /* the program to be, so say it the way a debugger does: the line that has not run yet.         */
+        struct symbolLineStore *l = symbolLineAt( r->s, retAddr );
+
+        if ( ( l ) && ( l->function ) )
+        {
+            _appendToOPBuffer( r, NULL, r->op.currentLine, LT_EVENT, "========== Halted by the debugger at 0x%08x: %s, line %d (not run yet) ==========",
+                               retAddr, l->function->funcname, l->startline );
+        }
+        else
+        {
+            _appendToOPBuffer( r, NULL, r->op.currentLine, LT_EVENT, "========== Halted by the debugger at 0x%08x ==========", retAddr );
+        }
     }
     else
     {
