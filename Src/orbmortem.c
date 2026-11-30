@@ -39,7 +39,8 @@ const char *protString[] = {"OFLOW", "ETM", NULL};
 #define DEFAULT_PM_BUFLEN_K (32)        /* Default size of the Postmortem buffer */
 #define DEFAULT_WINDOW_K    (256)       /* Default amount of the buffer decoded at a time */
 #define MAX_PM_BUFLEN_K     (2097151)   /* Largest buffer whose length in bytes fits an int */
-#define WINDOW_MAX_LINES    (2000000)   /* A window is made shorter when it would decode into more lines than this */
+#define DEFAULT_WINDOW_LINES_K (2000)  /* A window is made shorter when it would decode into more thousand lines than this (-L) */
+#define MAX_WINDOW_LINES_K  (1000000)
 #define WINDOW_MIN_BYTES    (1024)      /* ...but not shorter than this: the trace unit repeats its A-sync about this often */
 #define WINDOWS_KEPT_EACH_SIDE (2)      /* Decoded windows kept before and after the cursor's one */
 #define ISYNC_SEARCH_BYTES  (65536)     /* How far after an A-sync to look for the first I-sync */
@@ -75,6 +76,7 @@ struct Options
 
     int buflen;                         /* Length of post-mortem buffer, in bytes */
     int window;                         /* Amount of the buffer decoded at a time, in bytes */
+    int windowLines;                    /* ...and the most lines that may come to */
     int tag;                            /* which OFLOW stream are we decoding? */
     int port;                           /* Source information */
     char *server;
@@ -95,7 +97,8 @@ struct Options
     .hangTime = HANG_TIME_MS,
     .tag       = 2,
     .buflen    = DEFAULT_PM_BUFLEN_K * 1024,
-    .window    = DEFAULT_WINDOW_K * 1024
+    .window    = DEFAULT_WINDOW_K * 1024,
+    .windowLines = DEFAULT_WINDOW_LINES_K * 1000
 };
 
 /* A block of received data */
@@ -256,6 +259,8 @@ static void _printHelp( const char *const progName )
     genericsFPrintf( stderr, "                        Raise it if short gaps in the trace stop the capture" EOL );
     genericsFPrintf( stderr, "    -j, --journal:      <filename> Write the source lines of each capture, oldest first, as" EOL );
     genericsFPrintf( stderr, "                        file<TAB>line<TAB>function<TAB>text, for a debugger or editor to read" EOL );
+    genericsFPrintf( stderr, "    -L, --window-lines: <Lines> Decode at most this many thousand display lines at a time (Default %d)." EOL, DEFAULT_WINDOW_LINES_K );
+    genericsFPrintf( stderr, "                        Lower it if the display is slow to appear, raise it for more history per step" EOL );
     genericsFPrintf( stderr, "    -M, --no-colour:    Supress colour in output" EOL );
     genericsFPrintf( stderr, "    -O, --objdump-opts: <options> Options to pass directly to objdump" EOL );
     genericsFPrintf( stderr, "    -p, --protocol:     Protocol to communicate. Defaults to OFLOW if -s is not set, otherwise ETM" EOL );
@@ -275,7 +280,7 @@ static void _printHelp( const char *const progName )
     genericsFPrintf( stderr, "    -x, --hold-at:      <function | 0xaddress> Hold as soon as the trace reaches this function" EOL );
     genericsFPrintf( stderr, "                        (or address). Release with H to wait for the next time." EOL );
     genericsFPrintf( stderr, "    -W, --window:       <Length> Decode at most this much of the buffer at a time, in KBytes (Default %d KBytes;" EOL
-                     "                        less where the trace decodes into very many lines)." EOL, DEFAULT_WINDOW_K );
+                     "                        less where that would be more lines than -L allows)." EOL, DEFAULT_WINDOW_K );
     genericsFPrintf( stderr, "                        Up, PgUp or Home at the top of the display decodes the next part back." EOL );
     genericsFPrintf( stderr, "    -V, --version:      Print version and exit" EOL );
     genericsFPrintf( stderr, EOL "(Legacy protocol will connect one port higher than that set in -s)" EOL );
@@ -315,6 +320,7 @@ static struct option _longOptions[] =
     {"version", no_argument, NULL, 'V'},
     {"hold-at", required_argument, NULL, 'x'},
     {"window", required_argument, NULL, 'W'},
+    {"window-lines", required_argument, NULL, 'L'},
     {NULL, no_argument, NULL, 0}
 };
 // ====================================================================================================
@@ -325,7 +331,7 @@ static bool _processOptions( int argc, char *argv[], struct RunTime *r )
     bool protExplicit = false;
     bool serverExplicit = false;
 
-    while ( ( c = getopt_long ( argc, argv, "Ab:C:Dd:Ee:f:hH:j:VMO:p:P:rs:t:v:wW:x:", _longOptions, &optionIndex ) ) != -1 )
+    while ( ( c = getopt_long ( argc, argv, "Ab:C:Dd:Ee:f:hH:j:L:VMO:p:P:rs:t:v:wW:x:", _longOptions, &optionIndex ) ) != -1 )
         switch ( c )
         {
             // ------------------------------------
@@ -360,6 +366,21 @@ static bool _processOptions( int argc, char *argv[], struct RunTime *r )
                 }
 
                 r->options->window = ( int )k * 1024;
+            }
+            break;
+
+            // ------------------------------------
+            case 'L':
+            {
+                long k = strtol( optarg, NULL, 0 );
+
+                if ( ( k < 1 ) || ( k > MAX_WINDOW_LINES_K ) )
+                {
+                    genericsReport( V_ERROR, "Window lines must be 1 to %d thousand" EOL, MAX_WINDOW_LINES_K );
+                    return false;
+                }
+
+                r->options->windowLines = ( int )k * 1000;
             }
             break;
 
@@ -1854,7 +1875,7 @@ static struct sioline *_decodeFitted( struct RunTime *r, int64_t end, int64_t to
 /* The number of lines a byte of trace decodes into differs widely: about 10 where every branch */
 /* has its own address, about 1000 in a loop that the trace unit packs into 24 branches a byte. */
 /* A window of a fixed length was then hundreds of millions of lines, and took minutes and      */
-/* gigabytes. So decoding stops when there are more than WINDOW_MAX_LINES lines, and is done    */
+/* gigabytes. So decoding stops when there are more lines than the limit (-L), and is done      */
 /* again over a shorter length, worked out from how many bytes gave that many lines. The first  */
 /* length tried comes from the window made before, as the trace next to it is mostly alike, so  */
 /* one pass is the rule.                                                                        */
@@ -1865,7 +1886,7 @@ static struct sioline *_decodeFitted( struct RunTime *r, int64_t end, int64_t to
 
     if ( r->lastSpan )
     {
-        double f = ( r->lastLines > 0 ) ? ( 0.8 * WINDOW_MAX_LINES ) / r->lastLines : 4.0;
+        double f = ( r->lastLines > 0 ) ? ( 0.8 * r->options->windowLines ) / r->lastLines : 4.0;
         int64_t e = ( int64_t )( r->lastSpan * ( ( f > 4.0 ) ? 4.0 : f ) );
 
         if ( e < WINDOW_MIN_BYTES )
@@ -1898,7 +1919,7 @@ static struct sioline *_decodeFitted( struct RunTime *r, int64_t end, int64_t to
         r->opText = NULL;
         r->numLines = 0;
         r->opTextAlloc = 0;
-        r->lineCap = canShrink ? WINDOW_MAX_LINES : 0;
+        r->lineCap = canShrink ? r->options->windowLines : 0;
         r->capBytes = 0;
         _decodeRange( r, from, to );
 
