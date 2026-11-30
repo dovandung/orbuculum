@@ -167,6 +167,9 @@ struct RunTime
     int64_t  packetStart;               /* Buffer offset to decode from as packets, with no A-sync before it (-1: none) */
     bool     afterPause;                /* The capture began after a pause in the trace (or is a file): it starts with whole packets */
     bool     gotData;                   /* Something has been received since the start */
+    bool     runMarked;                 /* ETM4 with -r: the buffer still holds trace from before the last stop... */
+    uint64_t runStartTotal;             /* ...which ended at this count of received bytes */
+    int64_t  markOff;                   /* Buffer offset where the run that is shown begins; trace before it is only decoded (0: none) */
 
     struct SIOInstance *sio;            /* Our screen IO instance for managed I/O */
 
@@ -1276,6 +1279,27 @@ static void _reportNonflowEvents( struct RunTime *r )
 }
 
 // ====================================================================================================
+#define EX_RUN_MAX_BYTES    (1024)      /* More code than this in front of an exception: the address is not believed */
+#define ETM4_EX_DEBUG_HALT  (24)        /* ETMv4 exception type on Cortex-M: the core halted for the debugger */
+
+static void _exceptionLine( struct RunTime *r, struct TRACECPUState *cpu, symbolMemaddr retAddr )
+
+/* ETM4: the line for an exception taken at retAddr */
+
+{
+    if ( cpu->exception == ETM4_EX_DEBUG_HALT )
+    {
+        /* Not a call of a handler: nothing is going to return to here */
+        _appendToOPBuffer( r, NULL, r->op.currentLine, LT_EVENT, "========== Halted by the debugger at 0x%08x ==========", retAddr );
+    }
+    else
+    {
+        _appendToOPBuffer( r, NULL, r->op.currentLine, LT_EVENT, "========== Exception Entry (%d (%s) at 0x%08x return to %08x ) ==========",
+                           cpu->exception, TRACEExceptionName( cpu->exception ), r->op.workingAddr, retAddr );
+        _addRetToStack( r, retAddr );
+    }
+}
+// ====================================================================================================
 static void _traceCB( void *d )
 
 /* Callback function for when valid TRACE decode is detected */
@@ -1287,6 +1311,8 @@ static void _traceCB( void *d )
     uint32_t disposition;
     uint32_t targetAddr = 0; /* Just to avoid unitialised variable warning */
     bool linearRun = false;
+    bool exRun = false;                 /* ETM4: the instructions in front of an exception are being put out */
+    symbolMemaddr exReturn = 0;
     enum instructionClass ic;
     symbolMemaddr newaddr;
 
@@ -1321,9 +1347,23 @@ static void _traceCB( void *d )
                 }
                 else
                 {
-                    _appendToOPBuffer( r, NULL, r->op.currentLine, LT_EVENT, "========== Exception Entry (%d (%s) at 0x%08x return to %08x ) ==========",
-                                       cpu->exception, TRACEExceptionName( cpu->exception ), r->op.workingAddr, cpu->addr );
-                    _addRetToStack( r, cpu->addr );
+                    /* The address is where the exception was taken: everything from the last place the trace put us */
+                    /* up to it has been executed, and none of it is a branch (a branch would have sent an atom      */
+                    /* first). So those instructions are put out first (step 4), then the exception line. Without    */
+                    /* this the instructions in front of every interrupt were missing, and a single step in a        */
+                    /* debugger, which is trace on, an address and then this packet for the halt, showed nothing.    */
+                    exReturn = cpu->addr;
+
+                    if ( ( r->op.workingAddr != NO_DESTADDRESS ) && ( exReturn > r->op.workingAddr ) &&
+                            ( exReturn - r->op.workingAddr <= EX_RUN_MAX_BYTES ) )
+                    {
+                        exRun = linearRun = true;
+                        targetAddr = exReturn - 1;
+                    }
+                    else
+                    {
+                        _exceptionLine( r, cpu, exReturn );
+                    }
                 }
 
                 break;
@@ -1451,6 +1491,9 @@ static void _traceCB( void *d )
                                            /* ETM4 case - either not a branch or disposition is 1 */
                                            ( ( !linearRun ) && ( r->i.protocol == TRACE_PROT_ETM4 ) && ( ( !( ic & LE_IC_JUMP ) ) || ( disposition & 1 ) ) ) ||
 
+                                           /* ETM4, instructions in front of an exception - all executed */
+                                           ( exRun ) ||
+
                                            /* MTB case - a linear run to last address */
                                            ( ( linearRun ) && ( r->i.protocol == TRACE_PROT_MTB ) &&
                                              ( ( ( r->op.workingAddr != targetAddr ) && ( ! ( ic & LE_IC_JUMP ) ) )  ||
@@ -1459,6 +1502,19 @@ static void _traceCB( void *d )
             /* The text lives in the disassembly cache, so it can be referenced instead of copied */
             _appendRefToOPBuffer( r, l, r->op.currentLine, insExecuted ? LT_ASSEMBLY : LT_NASSEMBLY, a );
 
+
+            if ( exRun )
+            {
+                /* No atoms are used up here. A branch cannot be in this run; if the disassembly says there is */
+                /* one, the trace and the program do not belong together, and the run ends.                    */
+                if ( ic & ( LE_IC_JUMP | LE_IC_CALL ) )
+                {
+                    break;
+                }
+
+                r->op.workingAddr += ( ic & LE_IC_4BYTE ) ? 4 : 2;
+                continue;
+            }
 
             /* Move addressing along */
             if ( ( r->i.protocol != TRACE_PROT_ETM4 ) || ( ic & LE_IC_JUMP ) )
@@ -1533,6 +1589,12 @@ static void _traceCB( void *d )
             incAddr--;
         }
     }
+
+    if ( exRun )
+    {
+        r->op.workingAddr = exReturn;
+        _exceptionLine( r, cpu, exReturn );
+    }
 }
 
 // ====================================================================================================
@@ -1586,6 +1648,24 @@ static int64_t _syncAtOrBefore( struct RunTime *r, int64_t limit )
     return -1;
 }
 // ====================================================================================================
+static void _pumpRange( struct RunTime *r, int64_t from, int64_t to )
+
+/* Feed buffer offsets [from, to) to the decoder */
+
+{
+    int64_t i = ( r->rp + from ) % r->options->buflen;
+    int64_t n = to - from;
+
+    /* Two parts when the range wraps round the end of the ring buffer */
+    while ( n > 0 )
+    {
+        int64_t part = ( n < r->options->buflen - i ) ? n : r->options->buflen - i;
+        TRACEDecoderPump( &r->i, &r->pmBuffer[i], ( int )part, _traceCB, r );
+        n -= part;
+        i = 0;
+    }
+}
+// ====================================================================================================
 static void _decodeRange( struct RunTime *r, int64_t from, int64_t to )
 
 /* Decode buffer offsets [from, to) into the output buffer. A range starts at an A-sync (or at */
@@ -1601,16 +1681,31 @@ static void _decodeRange( struct RunTime *r, int64_t from, int64_t to )
     r->stackDepth = 0;
     r->stackDelPending = false;
 
-    int64_t i = ( r->rp + from ) % r->options->buflen;
-    int64_t n = to - from;
-
-    /* Two parts when the range wraps round the end of the ring buffer */
-    while ( n > 0 )
+    if ( ( r->markOff > from ) && ( r->markOff < to ) )
     {
-        int64_t part = ( n < r->options->buflen - i ) ? n : r->options->buflen - i;
-        TRACEDecoderPump( &r->i, &r->pmBuffer[i], ( int )part, _traceCB, r );
-        n -= part;
-        i = 0;
+        /* The trace in front of the mark belongs to earlier runs. It is decoded, because the decoder */
+        /* needs it (ETM4 gives only the low bits of an address after a stop; the rest comes from     */
+        /* what was sent before), but its lines are not kept.                                         */
+        int32_t n0 = r->numLines;
+        _pumpRange( r, from, r->markOff );
+
+        for ( int32_t l = n0; l < r->numLines; l++ )
+        {
+            if ( !r->opText[l].isRef )
+            {
+                free( r->opText[l].buffer );
+            }
+        }
+
+        r->numLines = n0;
+        r->op.currentLine = NO_LINE;
+        r->op.currentFileindex = NO_FILE;
+        r->op.currentFunctionptr = NULL;
+        _pumpRange( r, r->markOff, to );
+    }
+    else
+    {
+        _pumpRange( r, from, to );
     }
 }
 // ====================================================================================================
@@ -1782,9 +1877,21 @@ static void _showDecoded( struct RunTime *r )
     char t[120];
     int64_t len = _pmLen( r );
 
-    snprintf( t, sizeof( t ), "Decoded %" PRId64 "-%" PRId64 " of %" PRId64 " KB%s",
-              r->wBound[r->wFirst] / 1024, _windowEnd( r, r->wLast ) / 1024, len / 1024,
-              ( r->wBound[r->wFirst] > 0 ) ? ", Up at the top for more" : ", start of buffer" );
+    /* With a mark, the run that is shown is what counts: sizes are those of the run, in bytes when small */
+    int64_t m = r->markOff;
+    int64_t from = ( r->wBound[r->wFirst] > m ) ? r->wBound[r->wFirst] - m : 0;
+    int64_t to = _windowEnd( r, r->wLast ) - m;
+
+    if ( ( m > 0 ) && ( len - m < 4096 ) )
+    {
+        snprintf( t, sizeof( t ), "Decoded this run, %" PRId64 " bytes", len - m );
+    }
+    else
+    {
+        snprintf( t, sizeof( t ), "Decoded %" PRId64 "-%" PRId64 " of %" PRId64 " KB%s",
+                  from / 1024, to / 1024, ( len - m ) / 1024,
+                  ( from > 0 ) ? ", Up at the top for more" : ( m > 0 ) ? ", start of the run" : ", start of buffer" );
+    }
     SIOinfoText( r->sio, t );
 }
 // ====================================================================================================
@@ -1887,6 +1994,35 @@ static bool _dumpBuffer( struct RunTime *r )
     int64_t len = _pmLen( r );
     int64_t start = 0;
 
+    /* ETM4 with -r: the buffer was not emptied when the trace came back (see the resume code), so */
+    /* it holds earlier runs in front of the one that has just ended. Decoding starts at the last  */
+    /* A-sync in front of that run, and what is older is dropped; only the new run is shown.       */
+    r->markOff = 0;
+
+    if ( ( r->runMarked ) && ( r->options->traceProt == TRACE_PROT_ETM4 ) )
+    {
+        uint64_t runBytes = r->newTotalBytes - r->runStartTotal;
+
+        if ( runBytes < ( uint64_t )len )
+        {
+            int64_t mark = len - ( int64_t )runBytes;
+            int64_t s = _syncAtOrBefore( r, mark );
+
+            if ( s < 0 )
+            {
+                /* Nothing to start from in the older trace: it is of no use */
+                r->rp = ( r->rp + mark ) % r->options->buflen;
+            }
+            else
+            {
+                r->rp = ( r->rp + s ) % r->options->buflen;
+                r->markOff = mark - s;
+            }
+
+            len = _pmLen( r );
+        }
+    }
+
     /* A short run, such as a single step in a debugger, sends a few bytes and no A-sync: the ETM */
     /* only repeats that about every 1000 bytes. But it starts every run with an I-sync, and the  */
     /* bytes of a capture follow one another without a gap, so such a capture can be decoded from  */
@@ -1955,6 +2091,13 @@ static void _windowStep( struct RunTime *r, bool earlier )
 
     if ( earlier )
     {
+        /* The run that is shown begins at the mark: nothing in front of it */
+        if ( ( r->markOff > 0 ) && ( r->wBound[r->wFirst] <= r->markOff ) )
+        {
+            SIOalert( r->sio, "Start of the run" );
+            return;
+        }
+
         if ( r->wFirst > 0 )
         {
             /* Decoded before and freed again: its bounds are known */
@@ -2525,7 +2668,19 @@ int main( int argc, char *argv[] )
                 if ( _r.heldBytes > RESUME_BYTES )
                 {
                     _r.held = _r.autoHeld = false;
-                    _r.wp = _r.rp = 0;
+
+                    if ( _r.options->traceProt == TRACE_PROT_ETM4 )
+                    {
+                        /* ETM4 needs the earlier trace to make sense of a short run: keep it, and note */
+                        /* where the new run starts, so that only that run is shown (_dumpBuffer)        */
+                        _r.runStartTotal = _r.newTotalBytes;
+                        _r.runMarked = true;
+                    }
+                    else
+                    {
+                        _r.wp = _r.rp = 0;
+                    }
+
                     _r.afterPause = true;       /* Held because the trace stopped, and now it is back */
 
                     if ( _r.diving )
@@ -2590,6 +2745,7 @@ int main( int argc, char *argv[] )
                         {
                             _r.wp = _r.rp = 0;
                             _r.afterPause = false;      /* Released by hand: the trace may be in full flow */
+                            _r.runMarked = false;
 
                             if ( _r.options->holdAt )
                             {
