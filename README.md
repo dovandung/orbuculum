@@ -11,7 +11,7 @@
 **This fork** (dovandung/orbuculum) is Orbuculum 2.2.0 plus the changes listed at the top of [CHANGES.md](CHANGES.md). The main additions are:
 
 * `orbprofile`: code coverage straight from ETM trace (`-c`, lcov format with line, function and branch coverage), conditional branch counts in the KCacheGrind output, ETM4 (Cortex-M7) support, cycle counts from cycle-accurate ETM3.5, a capture buffer (`-b`) and corrected call costs.
-* `orbmortem`: ETM4 decode fixes, hold at a function or address (`-x`), windowed decode of large buffers (`-W`), dive into the function under the cursor.
+* `orbmortem`: ETM4 decode fixes, single steps and trace gap markers with ETM4, hold at a function or address (`-x`), windowed decode of large buffers (`-W`, `-L`), dive into the function under the cursor.
 * `orbtop`: three-decimal percentages and a cutoff option (`-k`).
 * `Support/orb2lcov.py`: lcov coverage from saved `orbprofile` KCacheGrind files.
 * libdwarf updated to 2.3.3. Windows binaries are built on every push (Actions, artifact `orbuculum-win64`).
@@ -818,7 +818,9 @@ The command line options of note are;
 
  `-t, --tag [number]`: Specify tag to decode, defaults to 2.
 
- `-W, --window [Length]`: Decode this much of the buffer at a time, in KBytes (Default 256 KBytes). Up, PgUp or Home at the top of the display decodes the part before it, Down, PgDown or End at the bottom the part after it.
+ `-L, --window-lines [Lines]`: Decode at most this many thousand display lines at a time (Default 2000). Lower it if the display is slow to appear, raise it for more history per step.
+
+ `-W, --window [Length]`: Decode at most this much of the buffer at a time, in KBytes (Default 256 KBytes); less where that would be more lines than `-L` allows. Up, PgUp or Home at the top of the display decodes the part before it, Down, PgDown or End at the bottom the part after it.
 
  `-x, --hold-at [function | 0xaddress]`: Hold as soon as the trace reaches this function (or address). Release with `H` to wait for the next time.
 
@@ -842,6 +844,20 @@ trace port keeps an unfinished 16-byte frame until more data arrive, though, so 
 one or two instructions, and the last bytes before any stop, would stay in the target. `orbtrace_gdb.py`
 therefore writes one word each to ITM channels 29 to 31 at every stop, which completes the frame
 (`set orbtrace-flush off` to stop that; nothing is written while the ITM is off).
+
+With ETM4 (`-P ETM4 -r`) stepping works in another way: the buffer is kept across the stops, decoding starts at
+the last A-sync before the step, and only the lines of the step are shown ("Decoded this run"). Without the gdb
+script (in Keil, say) the display is one instruction behind, as nothing completes the last frame.
+
+**Large buffers.** The buffer (`-b`) is decoded a part at a time. How many display lines a byte of trace becomes
+differs widely, from about 10 where every branch carries its address to about 1000 in a tight loop that ETM4 packs
+into 24 branches a byte, so a part is limited both in trace (`-W`) and in lines (`-L`); the status line shows which
+part is decoded. A part can only start at an A-sync, so it is never shorter than the distance between two of them.
+
+**Gaps.** With ETM4 a line `TRACE RESTARTS HERE (not continuous with the lines above)` marks each place where the
+trace unit left something out, because its buffer overflowed or the CPU was halted. The lines between two such
+markers are one unbroken sequence. Whether the trace unit can hold the CPU back instead of overflowing depends on
+the chip: on the STM32H750 it cannot (TRCIDR3.SYSSTALL reads 0), whatever is written to TRCSTALLCTLR.
 
 Orbprofile
 ----------
@@ -953,7 +969,7 @@ Things to know;
 * If the ETM overflows, executed code is missing from the trace and can show as not run. For exact coverage
   let the ETM stall the CPU instead (`startETM 0 1`).
 * Instructions made conditional by an `IT` block are not counted as branches.
-* ETM4 handling in orbprofile has been checked against simulated Cortex-M7 traces only, not yet on hardware.
+* ETM4 has been run on one Cortex-M7 (STM32H750, 480 MHz, about 40 MB/s of trace); the return stack must be off, as the decoder keeps none.
 * On Windows, source paths in the coverage file are `D:/...`. For `genhtml` under WSL convert them first:
   `sed -i 's#^SF:D:#SF:/mnt/d#' coverage.info`.
 

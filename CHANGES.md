@@ -1,4 +1,12 @@
 Version 2.3.0 In progress
+* ETM4 on hardware: orbprofile and orbmortem were run on a Cortex-M7 (STM32H750 at 480 MHz, 80 MHz trace clock, about 40 MB/s of trace), which brought out the fixes below
+* ETM4 decoder: an A-sync in a stream that is already synchronised no longer waits for the trace info packet, which lost the atoms sent in between; a buffer overrun in atom format 6; the zero count of the A-sync detection is cleared when decoding is restarted, and an A-sync of more than 11 zeros is accepted (it was missed when the bytes before it ended in a zero)
+* orbprofile: fast path for ETM4, the runs of plain instructions between two branches are counted once and spread over the lines when a result is written (about 600 million instructions a second decoded on the recording)
+* orbprofile: Ctrl+C ends the wait for the hub
+* orbmortem: single steps in a debugger with ETM4 (-r): the buffer is kept across the stops and the lines of the last run are shown; an exception or debug halt is shown with the instructions that ran up to it
+* orbmortem, ETM4: instructions were missing or shown as "ASSEMBLY NOT FOUND" where two decode windows meet; a window now runs on to the first address packet of the next one
+* orbmortem, ETM4: every place where the trace restarts after the trace unit left something out (overflow, halt) is marked with a "TRACE RESTARTS HERE" line
+* orbmortem: a decode window is limited by its number of lines as well as its length (-L, default 2 million lines); trace that decodes into about 1000 lines a byte made a 256 KB window hundreds of millions of lines, which took minutes and gigabytes
 * orbmortem: a capture with no A-sync in it (a single step in a debugger) is decoded from its first I-sync, when it began after a pause in the trace or is read from a file; it showed nothing before
 * Support/orbtrace_gdb.py: at every stop the end of the trace is pushed out of the target with ITM filler on channels 29 to 31, so short steps reach orbmortem (set orbtrace-flush off)
 * Windows: a read that completed just as its timeout expired lost its data, so a client of the hub now and then missed a whole Orbflow frame (about 4 KB of trace, with nothing reported). All tools reading from the network or a file with a timeout were affected.
