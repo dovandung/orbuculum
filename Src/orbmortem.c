@@ -1238,7 +1238,7 @@ static void _reportNonflowEvents( struct RunTime *r )
 
             /* A trace on packet in a running stream: the trace unit lost or left out what came before it */
             /* (its buffer overflowed, or the CPU was halted), so the lines do not follow on from there.  */
-            _appendRefToOPBuffer( r, NULL, r->op.currentLine, LT_EVENT, "========== TRACE RESTARTS HERE (not continuous with the lines above) ==========" );
+            _appendRefToOPBuffer( r, NULL, r->op.currentLine, LT_EVENT, "========== TRACE RESTARTS HERE (after a halt or lost trace: not continuous with the lines above) ==========" );
         }
     }
 

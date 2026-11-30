@@ -1,4 +1,8 @@
 Version 2.3.0 In progress
+* Support/orbtrace_gdb.py: at every stop the trace port and a trace buffer in front of it (STM32H7) get a manual flush before the ITM filler; the ETM of a Cortex-M7 kept the last bytes of every step (the address it halted at) until the next one, so orbmortem was a step behind
+* orbmortem: ended with a division by zero when a stop gave exactly one line (a single step with ETM4)
+* orbprofile, ETM4: a trace restart ends the open calls and is counted; an indirect call lost in the gap was resolved to the restart address and never returned, so the timeline nested ever deeper and the call graph had calls that never happened
+* orbprofile: -G keeps exception handlers in the timeline however short they are
 * ETM4 on hardware: orbprofile and orbmortem were run on a Cortex-M7 (STM32H750 at 480 MHz, 80 MHz trace clock, about 40 MB/s of trace), which brought out the fixes below
 * ETM4 decoder: an A-sync in a stream that is already synchronised no longer waits for the trace info packet, which lost the atoms sent in between; a buffer overrun in atom format 6; the zero count of the A-sync detection is cleared when decoding is restarted, and an A-sync of more than 11 zeros is accepted (it was missed when the bytes before it ended in a zero)
 * orbprofile: fast path for ETM4, the runs of plain instructions between two branches are counted once and spread over the lines when a result is written (about 600 million instructions a second decoded on the recording)

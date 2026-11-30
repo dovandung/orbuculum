@@ -21,6 +21,13 @@ a step over one source line may send nothing at all. At every stop this script t
 one word each to ITM channels 29, 30 and 31 through the debugger; they fill the frame and the
 waiting trace comes out. Nothing is done when the ITM is off. The words appear on those channels only.
 
+A trace source can hold bytes back as well: the ETM of a Cortex-M7 kept the last four or five of
+every step (the address it halted at) until the next one. So before the filler the script asks
+the trace port, and a trace buffer in front of it, for a manual flush, which makes the sources
+send what they have. It looks for these parts once, at the usual place (TPIU at 0xE0040000) and
+where the STM32H7 has them (ETF 0x5C014000, TPIU 0x5C015000), and only writes to what identifies
+itself as such a CoreSight part.
+
 Lines are printed as file:line, which VS Code turns into links. Needs a gdb built with Python.
 """
 import linecache
@@ -57,6 +64,15 @@ _ITM_STIM, _ITM_TER, _ITM_TCR, _ITM_LAR = 0xE0000000, 0xE0000E00, 0xE0000E80, 0x
 _FLUSH_FIRST, _FLUSH_COUNT = 29, 3              # ITM channels 29..31: one word each, 15 bytes in all
 _FLUSH_MASK = ((1 << _FLUSH_COUNT) - 1) << _FLUSH_FIRST
 
+# CoreSight parts that take a manual flush (bit 6 of the register at 0x304): where they can be,
+# and the device type each must report at 0xFCC. A trace buffer (ETF) comes before the port (TPIU),
+# as the flush has to pass along the path. The STM32H7 has them in its own debug area.
+_FLUSH_PARTS = ((0x5C014000, (0x32, 0x21)),     # STM32H7 ETF (trace link FIFO; 0x21 is an ETB)
+                (0x5C015000, (0x11,)),          # STM32H7 TPIU
+                (0xE0040000, (0x11,)))          # TPIU of a single-core Cortex-M
+_FFCR, _DEVTYPE, _CIDR1, _CS_LAR, _FFCR_MANUAL = 0x304, 0xFCC, 0xFF4, 0xFB0, 1 << 6
+_parts = {"found": None}                        # (register, value) to write for a flush; None: not looked for yet
+
 
 def _push_trace_out():
     """Complete the trace port's unfinished frame with ITM filler (see the top of this file).
@@ -82,6 +98,27 @@ def _push_trace_out():
                 return                           # ITM off: trace is not set up, leave it alone
             wr(_ITM_LAR, 0xC5ACCE55)
             wr(_ITM_TER, ter | _FLUSH_MASK)
+            _parts["found"] = None               # ...and the trace path may be another one
+
+        if _parts["found"] is None:
+            found = []
+            for base, types in _FLUSH_PARTS:
+                try:
+                    # Class 9 in the component ID: a CoreSight part; then its device type
+                    if ((rd(base + _CIDR1) >> 4) & 0xF) == 9 and (rd(base + _DEVTYPE) & 0xFF) in types:
+                        wr(base + _CS_LAR, 0xC5ACCE55)
+                        # Its setting does not change while tracing: read once, one write per stop
+                        found.append((base + _FFCR, rd(base + _FFCR) | _FFCR_MANUAL))
+                except (gdb.error, RuntimeError):
+                    pass                         # nothing at this address on this chip
+            _parts["found"] = found
+
+        for addr, value in _parts["found"]:
+            try:
+                wr(addr, value)
+            except (gdb.error, RuntimeError):
+                pass
+
         inf.write_memory(_ITM_STIM + 4 * _FLUSH_FIRST, bytes(4 * _FLUSH_COUNT))
     except (gdb.error, RuntimeError):
         pass                                     # no target, or memory not reachable: not our business

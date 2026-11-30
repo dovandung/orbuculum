@@ -854,7 +854,7 @@ differs widely, from about 10 where every branch carries its address to about 10
 into 24 branches a byte, so a part is limited both in trace (`-W`) and in lines (`-L`); the status line shows which
 part is decoded. A part can only start at an A-sync, so it is never shorter than the distance between two of them.
 
-**Gaps.** With ETM4 a line `TRACE RESTARTS HERE (not continuous with the lines above)` marks each place where the
+**Gaps.** With ETM4 a line `TRACE RESTARTS HERE (after a halt or lost trace: not continuous with the lines above)` marks each place where the
 trace unit left something out, because its buffer overflowed or the CPU was halted. The lines between two such
 markers are one unbroken sequence. Whether the trace unit can hold the CPU back instead of overflowing depends on
 the chip: on the STM32H750 it cannot (TRCIDR3.SYSSTALL reads 0), whatever is written to TRCSTALLCTLR.
