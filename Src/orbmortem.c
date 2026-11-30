@@ -39,7 +39,7 @@ const char *protString[] = {"OFLOW", "ETM", NULL};
 #define DEFAULT_PM_BUFLEN_K (32)        /* Default size of the Postmortem buffer */
 #define DEFAULT_WINDOW_K    (256)       /* Default amount of the buffer decoded at a time */
 #define MAX_PM_BUFLEN_K     (2097151)   /* Largest buffer whose length in bytes fits an int */
-#define WINDOW_MAX_LINES    (4000000)   /* A window is made shorter when it would decode into more lines than this */
+#define WINDOW_MAX_LINES    (2000000)   /* A window is made shorter when it would decode into more lines than this */
 #define WINDOW_MIN_BYTES    (1024)      /* ...but not shorter than this: the trace unit repeats its A-sync about this often */
 #define WINDOWS_KEPT_EACH_SIDE (2)      /* Decoded windows kept before and after the cursor's one */
 #define ISYNC_SEARCH_BYTES  (65536)     /* How far after an A-sync to look for the first I-sync */
@@ -146,6 +146,8 @@ struct RunTime
 
     int32_t lineCap;                    /* Decoding stops when it has made more lines than this (0: no limit) */
     int64_t lastSpan;                   /* Length in bytes of the window that was made last (0: none yet) */
+    int32_t lastLines;                  /* ...and its number of lines */
+    int64_t capBytes;                   /* Bytes decoded so far while lineCap is set */
     bool noAddrYet;                     /* ETM4: this decode has not had its first address packet yet */
     bool quietHead;                     /* ...and it does not start at the start of the buffer */
     struct sioline *opText;             /* Text of the output buffer */
@@ -1705,7 +1707,9 @@ static void _pumpRange( struct RunTime *r, int64_t from, int64_t to )
             /* Only counting lines: in pieces, to stop soon after there are too many */
             for ( int64_t o = 0; ( o < part ) && ( r->numLines <= r->lineCap ); o += 256 )
             {
-                TRACEDecoderPump( &r->i, &r->pmBuffer[i + o], ( int )( ( part - o < 256 ) ? part - o : 256 ), _traceCB, r );
+                int64_t piece = ( part - o < 256 ) ? part - o : 256;
+                TRACEDecoderPump( &r->i, &r->pmBuffer[i + o], ( int )piece, _traceCB, r );
+                r->capBytes += piece;
             }
 
             if ( r->numLines > r->lineCap )
@@ -1842,82 +1846,99 @@ static int64_t _isyncEnd( struct RunTime *r, int64_t from )
     return from;
 }
 // ====================================================================================================
-static int32_t _linesCapped( struct RunTime *r, int64_t from, int64_t to, int32_t cap )
+static struct sioline *_decodeFitted( struct RunTime *r, int64_t end, int64_t to, int64_t floor, int64_t *start, int32_t *n )
 
-/* Number of lines that buffer offsets [from, to) decode into; counting stops soon after cap */
-
-{
-    struct sioline *keep = r->opText;
-    int32_t keepLines = r->numLines;
-    int32_t keepAlloc = r->opTextAlloc;
-
-    r->opText = NULL;
-    r->numLines = 0;
-    r->opTextAlloc = 0;
-    r->lineCap = cap;
-    _decodeRange( r, from, to );
-    r->lineCap = 0;
-
-    int32_t n = r->numLines;
-
-    for ( int32_t i = 0; i < n; i++ )
-    {
-        if ( !r->opText[i].isRef )
-        {
-            free( r->opText[i].buffer );
-        }
-    }
-
-    free( r->opText );
-    r->opText = keep;
-    r->numLines = keepLines;
-    r->opTextAlloc = keepAlloc;
-    return n;
-}
-// ====================================================================================================
-static int64_t _fitStart( struct RunTime *r, int64_t end, int64_t to, int64_t floor )
-
-/* Where a window that ends at end (and is decoded up to to) starts: at an A-sync up to the  */
-/* window length (-W) in front of end, or at floor. The number of lines a byte of trace     */
-/* decodes into differs widely: about 10 where every branch has its own address, about 1000 */
-/* in a loop that the trace unit packs into 24 branches a byte. A window of a fixed length  */
-/* was then hundreds of millions of lines, and took minutes and gigabytes. So the window is */
-/* made shorter until it decodes into no more than WINDOW_MAX_LINES lines. It starts from   */
-/* four times the length of the last window, as the trace next to it is mostly alike.       */
+/* Decode a window that ends at end (and is decoded up to to) into a line array of its own. It  */
+/* starts at an A-sync up to the window length (-W) in front of end, or at floor; *start and *n */
+/* are set to where it starts and its number of lines.                                          */
+/* The number of lines a byte of trace decodes into differs widely: about 10 where every branch */
+/* has its own address, about 1000 in a loop that the trace unit packs into 24 branches a byte. */
+/* A window of a fixed length was then hundreds of millions of lines, and took minutes and      */
+/* gigabytes. So decoding stops when there are more than WINDOW_MAX_LINES lines, and is done    */
+/* again over a shorter length, worked out from how many bytes gave that many lines. The first  */
+/* length tried comes from the window made before, as the trace next to it is mostly alike, so  */
+/* one pass is the rule.                                                                        */
 
 {
     int64_t span = r->options->window;
     int64_t prev = -2;
 
-    if ( end <= floor )
+    if ( r->lastSpan )
     {
-        return floor;
-    }
+        double f = ( r->lastLines > 0 ) ? ( 0.8 * WINDOW_MAX_LINES ) / r->lastLines : 4.0;
+        int64_t e = ( int64_t )( r->lastSpan * ( ( f > 4.0 ) ? 4.0 : f ) );
 
-    if ( ( r->lastSpan ) && ( r->lastSpan * 4 < span ) )
-    {
-        span = r->lastSpan * 4;
+        if ( e < WINDOW_MIN_BYTES )
+        {
+            e = WINDOW_MIN_BYTES;
+        }
+
+        if ( e < span )
+        {
+            span = e;
+        }
     }
 
     while ( true )
     {
-        int64_t start = ( end - floor > span ) ? _syncAtOrBefore( r, end - span ) : floor;
+        int64_t from = ( end - floor > span ) ? _syncAtOrBefore( r, end - span ) : floor;
 
-        if ( start < floor )
+        if ( from < floor )
         {
-            start = floor;
+            from = floor;
         }
 
-        /* Short enough, cannot be made shorter, or few enough lines: this is it */
-        if ( ( end - start <= 2 * WINDOW_MIN_BYTES ) || ( start == prev ) ||
-                ( _linesCapped( r, start, to, WINDOW_MAX_LINES ) <= WINDOW_MAX_LINES ) )
+        /* A window this short, or one that cannot start any later, is taken whatever its size */
+        bool canShrink = ( end - from > 2 * WINDOW_MIN_BYTES ) && ( from != prev );
+
+        struct sioline *keep = r->opText;
+        int32_t keepLines = r->numLines;
+        int32_t keepAlloc = r->opTextAlloc;
+
+        r->opText = NULL;
+        r->numLines = 0;
+        r->opTextAlloc = 0;
+        r->lineCap = canShrink ? WINDOW_MAX_LINES : 0;
+        r->capBytes = 0;
+        _decodeRange( r, from, to );
+
+        bool tooMany = ( r->lineCap ) && ( r->numLines > r->lineCap );
+        struct sioline *got = r->opText;
+        int32_t lines = r->numLines;
+        int64_t used = r->capBytes;
+
+        r->lineCap = 0;
+        r->opText = keep;
+        r->numLines = keepLines;
+        r->opTextAlloc = keepAlloc;
+
+        if ( !tooMany )
         {
-            r->lastSpan = ( end - start > WINDOW_MIN_BYTES ) ? end - start : WINDOW_MIN_BYTES;
-            return start;
+            r->lastSpan = ( end - from > WINDOW_MIN_BYTES ) ? end - from : WINDOW_MIN_BYTES;
+            r->lastLines = lines;
+            *start = from;
+            *n = lines;
+            return got;
         }
 
-        prev = start;
-        span = ( end - start ) / 4;
+        for ( int32_t i = 0; i < lines; i++ )
+        {
+            if ( !got[i].isRef )
+            {
+                free( got[i].buffer );
+            }
+        }
+
+        free( got );
+        prev = from;
+
+        /* That many bytes gave the limit: a little less, and at most half of what was tried */
+        span = used * 8 / 10;
+
+        if ( span > ( end - from ) / 2 )
+        {
+            span = ( end - from ) / 2;
+        }
 
         if ( span < WINDOW_MIN_BYTES )
         {
@@ -2215,11 +2236,18 @@ static bool _dumpBuffer( struct RunTime *r )
     /* MTB has no sync points to start decoding at, so it is always decoded whole */
     if ( r->options->traceProt != TRACE_PROT_MTB )
     {
+        int32_t n;
         r->lastSpan = 0;
-        start = _fitStart( r, len, len, ( r->packetStart >= 0 ) ? r->packetStart : 0 );
+        struct sioline *l = _decodeFitted( r, len, len, ( r->packetStart >= 0 ) ? r->packetStart : 0, &start, &n );
+        free( r->opText );
+        r->opText = l;
+        r->numLines = n;
+        r->opTextAlloc = n;
     }
-
-    _decodeRange( r, start, len );
+    else
+    {
+        _decodeRange( r, start, len );
+    }
     _windowsSet( r, start, len );
 
     /* Submit this constructed buffer for display */
@@ -2243,6 +2271,9 @@ static void _windowStep( struct RunTime *r, bool earlier )
     int32_t cur = SIOgetCurrentLineno( r->sio );
     int32_t added = 0;
     int k;
+    struct sioline *pre = NULL;         /* Lines of a new window in front, decoded while its start was found */
+    int32_t preN = 0;
+    bool havePre = false;
 
     if ( !r->wNum )
     {
@@ -2268,7 +2299,13 @@ static void _windowStep( struct RunTime *r, bool earlier )
         {
             /* A new window in front of all the known ones */
             int64_t b0 = r->wBound[0];
-            int64_t from = _fitStart( r, b0, _isyncEnd( r, b0 ), 0 );
+            int64_t from = b0;
+
+            if ( b0 > 0 )
+            {
+                pre = _decodeFitted( r, b0, _isyncEnd( r, b0 ), 0, &from, &preN );
+                havePre = true;
+            }
 
             if ( from >= b0 )
             {
@@ -2297,8 +2334,8 @@ static void _windowStep( struct RunTime *r, bool earlier )
             k = 0;
         }
 
-        int32_t n;
-        struct sioline *l = _decodeWindow( r, k, &n );
+        int32_t n = preN;
+        struct sioline *l = havePre ? pre : _decodeWindow( r, k, &n );
         _insertLines( r, 0, l, n );
         r->wLines[k] = n;
         r->wFirst = k;
