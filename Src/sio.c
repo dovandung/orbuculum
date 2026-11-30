@@ -804,7 +804,10 @@ static void _outputStatus( struct SIOInstance *sio, uint64_t oldintervalBytes )
     if ( sio->opTextWline )
     {
         /* We have some opData stored, indicate where we are in it */
-        mvwprintw( sio->statusWindow, 0, 2, " %d%% (%d/%d) ", ( sio->opTextRline * 100 ) / ( sio->opTextWline - 1 ), sio->opTextRline + 1, sio->opTextWline );
+        /* (One line only: nothing to divide by. 64 bits: 100 times the line number passes 2^31 from 21 million lines) */
+        mvwprintw( sio->statusWindow, 0, 2, " %d%% (%d/%d) ",
+                   ( sio->opTextWline > 1 ) ? ( int )( ( ( int64_t )sio->opTextRline * 100 ) / ( sio->opTextWline - 1 ) ) : 100,
+                   sio->opTextRline + 1, sio->opTextWline );
     }
 
     if ( !sio->amDiving )
