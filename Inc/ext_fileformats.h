@@ -43,6 +43,14 @@ struct execEntryHash
     struct subcall *callRec;             /* The call record this instruction last made... */
     uint32_t callDst;                    /* ...and where that call went */
 
+    /* ETM4 fast path: the run of plain instructions after this one, up to the next one that gets an atom. */
+    /* It always executes as a whole, so it is counted here once and shared out later (orbprofile.c).      */
+    uint8_t  runState;                   /* 0 not looked at yet, 1 there is a run, 2 there is none to use */
+    uint32_t runN;                       /* Instructions in the run (this one not included) */
+    uint32_t runVisits;                  /* Source line changes inside the run */
+    struct execEntryHash *runLast;       /* The last instruction of the run */
+    uint64_t runPending;                 /* Times the run executed that are not in its instructions' counts yet */
+
     bool     special;                    /* A jump, call or return: anything that needs more than counting */
     bool     isP0;                       /* ETM4: gets an atom (a branch, ISB, WFI or WFE) */
     bool     p0Sequential;               /* ETM4: ...that carries on with the next instruction (ISB, WFI, WFE) */

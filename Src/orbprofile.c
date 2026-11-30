@@ -976,6 +976,109 @@ static uint32_t _etm4Resolve( struct RunTime *r, uint32_t dest )
     return popped;
 }
 // ====================================================================================================
+#define RUN_UNKNOWN (0)
+#define RUN_READY   (1)
+#define RUN_NONE    (2)
+#define RUN_MAX     (4096)              /* Longest run that is looked for */
+
+static void _runBuild( struct RunTime *r, struct execEntryHash *f )
+
+/* ETM4 fast path. An atom stands for every instruction up to the next branch, and in a loop  */
+/* the same stretch is executed over and over. The plain instructions after f, up to the one */
+/* that gets the atom, are found here once. From then on the stretch is counted in one step  */
+/* at f (runPending) and _runsFlush shares that out to its instructions.                      */
+/* A stretch is left to the instruction by instruction way if something in it is not known,  */
+/* or if it runs from one function into the next, which is a trace fault to be reported.     */
+
+{
+    struct execEntryHash *prev = f;
+    struct execEntryHash *h;
+    uint32_t addr = f->addr + ( f->is4Byte ? 4 : 2 );
+    uint32_t n = 0;
+    uint32_t visits = 0;
+
+    f->runState = RUN_NONE;
+
+    for ( ; n < RUN_MAX; n++ )
+    {
+        if ( !_hashFindOrCreate( r, addr, &h ) )
+        {
+            return;
+        }
+
+        if ( h->isP0 )
+        {
+            break;
+        }
+
+        if ( ( h->line != prev->line ) || ( h->functionindex != prev->functionindex ) )
+        {
+            if ( h->functionindex != prev->functionindex )
+            {
+                return;
+            }
+
+            visits++;
+        }
+
+        prev = h;
+        addr += h->is4Byte ? 4 : 2;
+    }
+
+    if ( ( n ) && ( n < RUN_MAX ) )
+    {
+        f->runN = n;
+        f->runVisits = visits;
+        f->runLast = prev;
+        f->runState = RUN_READY;
+    }
+}
+// ====================================================================================================
+static void _runsFlush( struct RunTime *r )
+
+/* ETM4 fast path: put the executions counted per run into the counts of the instructions. To be */
+/* called before the counts are used (coverage, profile).                                        */
+
+{
+    struct execEntryHash *f, *tmp;
+
+    HASH_ITER( hh, r->insthead, f, tmp )
+    {
+        if ( !f->runPending )
+        {
+            continue;
+        }
+
+        /* By address: the 'next instruction' shortcuts of the records are rewritten as the trace */
+        /* is followed (after an exception they point at the handler), so they are no guide here  */
+        struct execEntryHash *prev = f;
+        struct execEntryHash *h;
+        uint32_t addr = f->addr + ( f->is4Byte ? 4 : 2 );
+
+        for ( uint32_t i = 0; i < f->runN; i++ )
+        {
+            HASH_FIND_INT( r->insthead, &addr, h );
+
+            if ( !h )
+            {
+                break;
+            }
+
+            h->count += f->runPending;
+
+            if ( h->line != prev->line )
+            {
+                h->scount += f->runPending;
+            }
+
+            prev = h;
+            addr += h->is4Byte ? 4 : 2;
+        }
+
+        f->runPending = 0;
+    }
+}
+// ====================================================================================================
 static void _etm4Atom( struct RunTime *r, bool taken )
 
 /* ETM4: one atom. Every instruction up to the next P0 element (branch, ISB, WFI, WFE) executed, */
@@ -1005,6 +1108,24 @@ static void _etm4Atom( struct RunTime *r, bool taken )
             /* Executed, and not a branch (as 'not actioned' it can't move anywhere but on, which */
             /* matters for SVC and UDF, encoded like conditional branches)                         */
             _handleInstruction( r, false, 0 );
+
+            if ( h->runState == RUN_UNKNOWN )
+            {
+                _runBuild( r, h );
+            }
+
+            if ( ( h->runState == RUN_READY ) && ( r->op.h == h ) )
+            {
+                /* The rest of the stretch in one step; the next instruction is the one with the atom */
+                h->runPending++;
+                r->instExecuted += h->runN;
+                r->lineVisits += h->runVisits;
+                steps += h->runN;
+                r->op.h = h->runLast;
+                r->op.workingAddr = h->runLast->addr + ( h->runLast->is4Byte ? 4 : 2 );
+                r->op.link = &h->runLast->seqH;
+            }
+
             continue;
         }
 
@@ -2149,6 +2270,8 @@ static void _liveUpdate( struct RunTime *r )
 /* The file is written under a temporary name and then renamed, so a reader never sees half of it. */
 
 {
+    _runsFlush( r );
+
     struct coverageTotals t;
     char tmpName[1024];
     bool have = false;
@@ -2657,6 +2780,9 @@ int main( int argc, char *argv[] )
         genericsReport( V_INFO, "Cycle accurate: %" PRIu64 " cycles for %" PRIu64 " instructions (%" PRIu64 " from cycle count packets)" EOL,
                         _r.cyclesExecuted, _r.instExecuted, _r.packetCycles );
     }
+
+    /* ETM4 fast path: the counts kept per run go to their instructions before anything is written */
+    _runsFlush( &_r );
 
     /* Coverage only needs executed instructions, so it doesn't depend on calls being seen */
     if ( _r.options->lcovfile )
