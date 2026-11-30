@@ -142,6 +142,8 @@ struct RunTime
     int wFirst;
     int wLast;
 
+    bool noAddrYet;                     /* ETM4: this decode has not had its first address packet yet */
+    bool quietHead;                     /* ...and it does not start at the start of the buffer */
     struct sioline *opText;             /* Text of the output buffer */
     int32_t lineNum;                    /* Current line number in output buffer */
     int32_t numLines;                   /* Number of lines in the output buffer */
@@ -1318,6 +1320,13 @@ static void _traceCB( void *d )
 
     /* 1: Report anything that doesn't affect the flow */
     /* =============================================== */
+    if ( ( r->options->traceProt == TRACE_PROT_ETM4 ) && ( r->noAddrYet ) && ( r->quietHead ) )
+    {
+        /* Trace on, between the A-sync this decode started at and its first address packet: the window */
+        /* in front of this one, which runs on to that address packet, shows it.                        */
+        ( void )TRACEStateChanged( &r->i, EV_CH_TRACESTART );
+    }
+
     _reportNonflowEvents( r );
 
     /* 2: Deal with exception entry */
@@ -1344,6 +1353,10 @@ static void _traceCB( void *d )
                 if ( !TRACEStateChanged( &r->i, EV_CH_ADDRESS ) )
                 {
                     _traceReport( V_DEBUG, "Exception occured without return address specification" );
+                }
+                else if ( r->noAddrYet )
+                {
+                    /* Before the first address packet of this decode: the window before it shows this one */
                 }
                 else
                 {
@@ -1398,6 +1411,7 @@ static void _traceCB( void *d )
         r->stackDelPending = false;
         /* Whatever the state was, this is an explicit setting of an address, so we need to respect it */
         r->op.workingAddr = cpu->addr;
+        r->noAddrYet = false;
     }
     else
     {
@@ -1431,6 +1445,14 @@ static void _traceCB( void *d )
         /* program flow (and which point the disposition bit tells you if that jump was taken or not).                                */
         incAddr = cpu->eatoms + cpu->natoms;
         disposition = cpu->disposition;
+
+        /* ETM4: atoms can arrive after the trace info packet and before the first address packet. A */
+        /* decoder that started at that A-sync cannot place them; the window before this one, which  */
+        /* runs on to that address packet, puts them out.                                            */
+        if ( ( r->options->traceProt == TRACE_PROT_ETM4 ) && ( r->noAddrYet ) )
+        {
+            incAddr = 0;
+        }
     }
 
     /* 4: Execute the flow instructions */
@@ -1678,6 +1700,8 @@ static void _decodeRange( struct RunTime *r, int64_t from, int64_t to )
     r->op.currentFileindex = NO_FILE;
     r->op.currentFunctionptr = NULL;
     r->op.workingAddr = NO_DESTADDRESS;
+    r->noAddrYet = true;
+    r->quietHead = ( from > 0 ) && ( r->markOff <= 0 );
     r->stackDepth = 0;
     r->stackDelPending = false;
 
@@ -1718,12 +1742,36 @@ static void _quietReport( enum verbLevel l, const char *fmt, ... )
     ( void )fmt;
 }
 // ====================================================================================================
+struct isyncSearch
+{
+    struct TRACEDecoder *sd;
+    bool needAddress;                   /* Only a report with an address counts */
+    bool got;
+};
+
 static void _isyncCB( void *d )
 
-/* The I-sync search decoder reported something: the first report after an A-sync is the I-sync */
+/* The I-sync search decoder reported something. With ETM3.5 the first report after an A-sync is */
+/* the I-sync. With ETM4 the trace info packet is reported first, and atoms can follow it before */
+/* the address packet: only that one gives a decoder starting at the A-sync its position. (The   */
+/* address in an exception packet is not that one; the address packet after it is.)              */
 
 {
-    *( bool * )d = true;
+    struct isyncSearch *q = ( struct isyncSearch * )d;
+
+    if ( !q->needAddress )
+    {
+        q->got = true;
+        return;
+    }
+
+    bool ex = TRACEStateChanged( q->sd, EV_CH_EX_ENTRY );
+    bool addr = TRACEStateChanged( q->sd, EV_CH_ADDRESS );
+
+    if ( ( addr ) && ( !ex ) )
+    {
+        q->got = true;
+    }
 }
 // ====================================================================================================
 static int64_t _isyncEnd( struct RunTime *r, int64_t from )
@@ -1743,16 +1791,18 @@ static int64_t _isyncEnd( struct RunTime *r, int64_t from )
     }
 
     TRACEDecoderForceSync( &sd, false );
+    ( void )TRACEStateChanged( &sd, EV_CH_ADDRESS );
+    ( void )TRACEStateChanged( &sd, EV_CH_EX_ENTRY );
 
     int64_t len = _pmLen( r );
-    bool got = false;
+    struct isyncSearch q = { .sd = &sd, .needAddress = ( r->options->traceProt == TRACE_PROT_ETM4 ), .got = false };
 
     for ( int64_t o = from; ( o < len ) && ( o < from + ISYNC_SEARCH_BYTES ); o++ )
     {
         uint8_t c = _pmByte( r, o );
-        TRACEDecoderPump( &sd, &c, 1, _isyncCB, &got );
+        TRACEDecoderPump( &sd, &c, 1, _isyncCB, &q );
 
-        if ( got )
+        if ( q.got )
         {
             return o + 1;
         }

@@ -244,7 +244,8 @@ static bool _pumpAction( struct TRACEDecoderEngine *e, struct TRACECPUState *cpu
     assert( j );
 
     /* Perform A-Sync accumulation check ( Section 6.4.2 ) */
-    if ( ( j->asyncCount == 11 ) && ( c == 0x80 ) )
+    /* (At least 11: the last byte of the packet in front of it can be a zero as well) */
+    if ( ( j->asyncCount >= 11 ) && ( c == 0x80 ) )
     {
         DEBUG( "A-Sync Accumulation complete" EOL );
 
@@ -1107,7 +1108,18 @@ static bool _synced( struct TRACEDecoderEngine *e )
 static void _forceSync(  struct TRACEDecoderEngine *e, bool isSynced )
 
 {
-    ( ( struct ETM4DecodeState * )e )->p = ( isSynced ) ? TRACE_IDLE : TRACE_UNSYNCED;
+    struct ETM4DecodeState *j = ( struct ETM4DecodeState * )e;
+
+    j->p = ( isSynced ) ? TRACE_IDLE : TRACE_UNSYNCED;
+
+    /* Nothing of the stream decoded before may carry over. A count of zero bytes left from its last */
+    /* bytes made the A-sync at the new starting point one zero too long, so it was not recognised,  */
+    /* and decoding then began at some later place.                                                 */
+    if ( !isSynced )
+    {
+        j->asyncCount = 0;
+        j->rxedISYNC = false;
+    }
 }
 
 // ====================================================================================================
