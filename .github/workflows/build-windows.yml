@@ -81,15 +81,15 @@ jobs:
           name: orbuculum-win64
           path: ./orbuculum/build/install/**/*.*
           if-no-files-found: error
-      # A tag v... publishes the same files as a release
+      # A branch release/v... publishes the same files as a release with the tag v... on this commit
       - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/heads/release/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = "${{ github.ref_name }}".Substring(8)
           $zip = "orbuculum-win64-$tag.zip"
           Compress-Archive -Path ./orbuculum/build/install/* -DestinationPath $zip
           $notes = "Windows x64 build of commit ${{ github.sha }} (build run ${{ github.run_id }}).`n`nUnpack the whole zip into an empty folder; the tools are in ``bin`` with the DLLs they need.`nThe tools that read an ELF file also need ``arm-none-eabi-objdump`` on the PATH (or named by ``OBJDUMP``).`n`nChanges are listed in CHANGES.md.`n"
-          gh release create $tag $zip --repo ${{ github.repository }} --title "Orbuculum $tag (Windows x64)" --notes $notes
+          gh release create $tag $zip --target ${{ github.sha }} --repo ${{ github.repository }} --title "Orbuculum $tag (Windows x64)" --notes $notes
