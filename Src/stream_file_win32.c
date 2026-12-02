@@ -61,5 +61,6 @@ struct Stream *streamCreateFile( const char *file )
         return NULL;
     }
 
+    stream->base.isFile = true;
     return &stream->base.base;
 }

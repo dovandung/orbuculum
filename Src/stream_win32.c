@@ -42,8 +42,10 @@ static enum ReceiveResult _win32StreamReceive( struct Stream *stream, void *buff
 
     if ( readResult )
     {
+        /* Completed at once: the next read has to start after it (this was left out, so the same */
+        /* piece of a file would have been read again)                                            */
         *receivedSize = bytesRead;
-        asyncRead.Offset += bytesRead;
+        self->readOffset += bytesRead;
         return RECEIVE_RESULT_OK;
     }
 
@@ -54,7 +56,10 @@ static enum ReceiveResult _win32StreamReceive( struct Stream *stream, void *buff
 
     // async operation
 
-    DWORD waitResult = WaitForSingleObjectEx( self->readDoneEvent, _convertTimeout( timeout ), true );
+    /* A read from a file is waited for however long it takes. With the timeout of the caller (1 ms */
+    /* in orbprofile) a read that needs the disk was given up and started again for ever when the  */
+    /* file was not in the cache: the program sat there doing nothing.                              */
+    DWORD waitResult = WaitForSingleObjectEx( self->readDoneEvent, self->isFile ? INFINITE : _convertTimeout( timeout ), true );
 
     if ( waitResult == WAIT_TIMEOUT )
     {

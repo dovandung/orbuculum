@@ -16,6 +16,7 @@ struct Win32Stream
     HANDLE source;
     HANDLE readDoneEvent;
     uint64_t readOffset;
+    bool isFile;                /* A file: a read always completes, so it is waited for and never given up */
 };
 
 bool streamWin32Initialize( struct Win32Stream *stream, HANDLE sourceHandle );
