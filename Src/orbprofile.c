@@ -51,6 +51,7 @@ const char *protString[] = {"OFLOW", "ETM", NULL};
 /* Direct-mapped cache in front of the instruction hash table (decoding looks up every instruction) */
 #define ICACHE_BITS (16)
 #define ICACHE_SIZE (1 << ICACHE_BITS)
+#define CALLCACHE_SIZE (1024)             /* Call records at hand without a hash lookup (a power of two) */
 
 #ifdef ORBPROFILE_DEBUG
 #define DBG_OUT(...) fprintf(stderr,__VA_ARGS__)
@@ -217,6 +218,8 @@ struct RunTime
     uint64_t traceFaults;                       /* Times execution ran from one function straight into the next */
     uint64_t traceRestarts;                     /* ETM4: times the trace unit restarted the trace (it left something out before) */
     bool etm4Started;                           /* ETM4: the first trace on packet has been seen */
+    bool etm4Running;                           /* ETM4 and sampling: _traceCB may take the short way */
+    struct subcall *callCache[CALLCACHE_SIZE];  /* Call records by caller and destination, a shortcut to the hash table */
     struct traceFault fault[FAULTS_KEPT];       /* The first of them */
     volatile bool faultStop;                    /* -X: one was found, the receiving thread is to stop and dump */
     uint64_t faultAtDecoded;                    /* Trace given to the decoder before the block with the first one */
@@ -484,16 +487,25 @@ static void _callEvent( struct RunTime *r, uint32_t retAddr, uint32_t to, struct
     }
     else
     {
-        HASH_FIND( hh, r->subhead, &r->substack[r->substacklen].sig, sizeof( struct subcallSig ), s );
-    }
+        /* An indirect call that goes to several places finds its records here */
+        struct subcall **const cc = &r->callCache[( ( retAddr >> 1 ) ^ ( ( to >> 1 ) * 0x9E3779B1u >> 16 ) ) & ( CALLCACHE_SIZE - 1 )];
+        s = *cc;
 
-    if ( !s )
-    {
-        /* This call entry doesn't exist (i.e. it's the first time this from/to pair have been seen...let's create it */
-        s = ( struct subcall * )calloc( 1, sizeof( struct subcall ) );
-        MEMCHECKV( s );
-        memcpy( &s->sig, &r->substack[r->substacklen].sig, sizeof( struct subcallSig ) );
-        HASH_ADD( hh, r->subhead, sig, sizeof( struct subcallSig ), s );
+        if ( ( !s ) || ( s->sig.src != retAddr ) || ( s->sig.dst != to ) )
+        {
+            HASH_FIND( hh, r->subhead, &r->substack[r->substacklen].sig, sizeof( struct subcallSig ), s );
+
+            if ( !s )
+            {
+                /* This call entry doesn't exist (i.e. it's the first time this from/to pair have been seen...let's create it */
+                s = ( struct subcall * )calloc( 1, sizeof( struct subcall ) );
+                MEMCHECKV( s );
+                memcpy( &s->sig, &r->substack[r->substacklen].sig, sizeof( struct subcallSig ) );
+                HASH_ADD( hh, r->subhead, sig, sizeof( struct subcallSig ), s );
+            }
+
+            *cc = s;
+        }
     }
 
     if ( from )
@@ -1416,6 +1428,12 @@ static void _etm4CB( struct RunTime *r, struct TRACECPUState *cpu )
     }
 }
 // ====================================================================================================
+/* The changes an ETM4 message can bring that this program looks at */
+#define ETM4_CHANGES ( ( 1u << EV_CH_CYCLECOUNT ) | ( 1u << EV_CH_TRACESTART ) | ( 1u << EV_CH_EXRETURN ) | \
+                       ( 1u << EV_CH_ADDRESS ) | ( 1u << EV_CH_EX_ENTRY ) | ( 1u << EV_CH_ENATOMS ) )
+
+static void _traceCBGeneral( struct RunTime *r );
+
 static void _traceCB( void *d )
 
 /* Callback function for when valid TRACE decode is detected */
@@ -1423,23 +1441,20 @@ static void _traceCB( void *d )
 {
     struct RunTime *r       = ( struct RunTime * )d;
     struct TRACECPUState *cpu = &r->i.cpu;
-    static uint32_t incAddr        = 0;
-    static uint32_t disposition    = 0;
-    static uint32_t deferredCycles = 0;
-    uint32_t cycleBudget           = 0;
 
-    if ( ( r->sampling ) && ( r->options->tProtocol == TRACE_PROT_ETM4 ) )
+    if ( r->etm4Running )
     {
-        /* ETM4, running: nearly every message is just atoms or just an address. Those two */
-        /* are taken here; what is done is the same as on the general way below.           */
+        /* ETM4, sampling: nearly every message is just atoms or just an address. Those two are */
+        /* taken here; what is done is the same as on the general way. Changes that are never   */
+        /* looked at stay in the record, so they are left out of the comparison.                */
         const uint32_t ch = cpu->changeRecord;
 
-        if ( ch == ( 1u << EV_CH_ENATOMS ) )
+        if ( ( ch & ETM4_CHANGES ) == ( 1u << EV_CH_ENATOMS ) )
         {
             uint32_t n = cpu->eatoms + cpu->natoms;
             uint32_t disp = cpu->disposition;
 
-            cpu->changeRecord = 0;
+            cpu->changeRecord = ch & ~( 1u << EV_CH_ENATOMS );
             r->op.lasttstamp = cpu->instCount;
 
             while ( n-- )
@@ -1455,14 +1470,28 @@ static void _traceCB( void *d )
             return;
         }
 
-        if ( ch == ( 1u << EV_CH_ADDRESS ) )
+        if ( ( ch & ETM4_CHANGES ) == ( 1u << EV_CH_ADDRESS ) )
         {
-            cpu->changeRecord = 0;
+            cpu->changeRecord = ch & ~( 1u << EV_CH_ADDRESS );
             r->op.lasttstamp = cpu->instCount;
             _etm4Address( r, cpu->addr );
             return;
         }
     }
+
+    _traceCBGeneral( r );
+}
+// ====================================================================================================
+static __attribute__( ( noinline ) ) void _traceCBGeneral( struct RunTime *r )
+
+/* Every message that is not taken care of in _traceCB */
+
+{
+    struct TRACECPUState *cpu = &r->i.cpu;
+    static uint32_t incAddr        = 0;
+    static uint32_t disposition    = 0;
+    static uint32_t deferredCycles = 0;
+    uint32_t cycleBudget           = 0;
 
     /* This routine gets called when valid data are available */
     /* if these are the first data, then reset counters etc.  */
@@ -1478,6 +1507,7 @@ static void _traceCB( void *d )
             r->op.workingAddr = cpu->addr;
             DBG_OUT( "Got initial address %08x" EOL, r->op.workingAddr );
             r->sampling  = true;
+            r->etm4Running = ( r->options->tProtocol == TRACE_PROT_ETM4 );
         }
 
         /* Create false entry for an unknown position. It isn't executed code, so it isn't */
