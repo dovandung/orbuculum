@@ -50,6 +50,8 @@ struct execEntryHash
     uint32_t runVisits;                  /* Source line changes inside the run */
     struct execEntryHash *runLast;       /* The last instruction of the run */
     uint64_t runPending;                 /* Times the run executed that are not in its instructions' counts yet */
+    struct execEntryHash *runP0;         /* The instruction after the run, which gets the atom, if it is in the same function */
+    bool     runP0Visit;                 /* ...and if it starts a new source line */
 
     bool     special;                    /* A jump, call or return: anything that needs more than counting */
     bool     isP0;                       /* ETM4: gets an atom (a branch, ISB, WFI or WFE) */

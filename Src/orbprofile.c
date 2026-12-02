@@ -1031,12 +1031,21 @@ static void _runBuild( struct RunTime *r, struct execEntryHash *f )
         addr += h->is4Byte ? 4 : 2;
     }
 
-    if ( ( n ) && ( n < RUN_MAX ) )
+    if ( n < RUN_MAX )
     {
-        f->runN = n;
-        f->runVisits = visits;
-        f->runLast = prev;
-        f->runState = RUN_READY;
+        /* h is the instruction that gets the atom. If it is in the same function as the one before it */
+        /* (anything else is a trace fault, which the instruction by instruction way reports) the      */
+        /* whole atom can be accounted in one go (_etm4AtomQuick), also with no instruction in between */
+        f->runP0 = ( h->functionindex == prev->functionindex ) ? h : NULL;
+        f->runP0Visit = ( h->line != prev->line );
+
+        if ( ( n ) || ( f->runP0 ) )
+        {
+            f->runN = n;
+            f->runVisits = visits;
+            f->runLast = prev;
+            f->runState = RUN_READY;
+        }
     }
 }
 // ====================================================================================================
@@ -1083,6 +1092,120 @@ static void _runsFlush( struct RunTime *r )
 
         f->runPending = 0;
     }
+}
+// ====================================================================================================
+static inline bool _etm4AtomQuick( struct RunTime *r, bool taken )
+
+/* ETM4: one atom, the usual case in one step. The position is known, the stretch of plain  */
+/* instructions from it up to the instruction with the atom has been looked at before        */
+/* (_runBuild) and nothing is waiting. Does exactly what _etm4Atom does for that case, with   */
+/* one pass over the state. Returns false, with nothing changed, when it is not that case.   */
+
+{
+    struct execEntryHash **link = r->op.link;
+    const uint32_t addr = r->op.workingAddr;
+    struct execEntryHash *h = link ? *link : NULL;
+    struct execEntryHash *oldh = r->op.h;
+    struct execEntryHash *p;
+    bool looked = false;
+
+    if ( ( r->op.etm4Pending ) || ( r->pendingCycles ) )
+    {
+        return false;
+    }
+
+    if ( ( !h ) || ( h->addr != addr ) )
+    {
+        const uint32_t ci = ( addr >> 1 ) & ( ICACHE_SIZE - 1 );
+
+        if ( ( r->icacheAddr[ci] != addr ) || ( !r->icacheEntry[ci] ) )
+        {
+            return false;
+        }
+
+        h = r->icacheEntry[ci];
+        looked = true;
+    }
+
+    if ( ( h->runState != RUN_READY ) || ( !h->runP0 ) )
+    {
+        return false;
+    }
+
+    if ( ( looked ) && ( link ) )
+    {
+        *link = h;
+    }
+
+    /* The first instruction of the stretch */
+    h->count++;
+    r->instExecuted++;
+
+    if ( ( oldh ) && ( ( h->line != oldh->line ) || ( h->functionindex != oldh->functionindex ) ) )
+    {
+        h->scount++;
+        r->lineVisits++;
+
+        if ( ( h->functionindex != oldh->functionindex ) && ( h->addr == oldh->addr + ( oldh->is4Byte ? 4 : 2 ) ) )
+        {
+            _traceFault( r, oldh, h );
+        }
+    }
+
+    /* The rest of it, shared out to its instructions later (_runsFlush), and the one with the atom */
+    p = h->runP0;
+    h->runPending++;
+    p->count++;
+    r->instExecuted += h->runN + 1;
+    r->lineVisits += h->runVisits;
+
+    if ( h->runP0Visit )
+    {
+        p->scount++;
+        r->lineVisits++;
+    }
+
+    r->op.oldh = h->runLast;
+    r->op.h = p;
+
+    if ( taken )
+    {
+        if ( p->isCondJump )
+        {
+            p->taken++;
+        }
+
+        if ( ( p->isJump ) || ( p->isSubCall ) )
+        {
+            r->op.workingAddr = p->jumpdest;
+            r->op.link = &p->jumpH;
+        }
+        else
+        {
+            r->op.workingAddr = p->addr + ( p->is4Byte ? 4 : 2 );
+            r->op.link = p->isReturn ? &p->jumpH : &p->seqH;
+        }
+
+        if ( !p->p0Sequential )
+        {
+            if ( ( ( p->isJump ) || ( p->isSubCall ) ) && ( ( p->jumpdest & SPECIALS_MASK ) != SPECIALS_MASK ) )
+            {
+                _checkJumps( r, true );
+            }
+            else
+            {
+                r->op.workingAddr = NO_DESTADDRESS;
+                r->op.etm4Pending = true;
+            }
+        }
+    }
+    else
+    {
+        r->op.workingAddr = p->addr + ( p->is4Byte ? 4 : 2 );
+        r->op.link = &p->seqH;
+    }
+
+    return true;
 }
 // ====================================================================================================
 static void _etm4Atom( struct RunTime *r, bool taken )
@@ -1191,6 +1314,42 @@ static void _etm4Exception( struct RunTime *r, uint32_t retAddr )
     r->op.etm4ExRetAddr = retAddr;
 }
 // ====================================================================================================
+static inline void _etm4Address( struct RunTime *r, uint32_t addr )
+
+/* ETM4: an address that does not come with an exception packet */
+
+{
+    if ( r->op.etm4ExPending )
+    {
+        /* Start of the exception handler: a call from where it returns to */
+        DBG_OUT( "HANDLER %08x" EOL, addr );
+        r->op.etm4ExPending = false;
+        _callEvent( r, r->op.etm4ExRetAddr, addr, NULL );
+        r->op.workingAddr = addr;
+    }
+    else
+    {
+        uint32_t popped = 0;
+
+        if ( r->op.etm4Pending )
+        {
+            /* Destination of the last indirect branch */
+            popped = _etm4Resolve( r, addr );
+        }
+
+        if ( ( r->op.etm4ExReturn ) && ( !popped ) )
+        {
+            /* Exception return without a return instruction seen: close the exception's call */
+            _returnEvent( r, addr, true );
+        }
+
+        r->op.workingAddr = addr;
+        DBG_OUT( "A:%08x" EOL, addr );
+    }
+
+    r->op.etm4ExReturn = false;
+}
+// ====================================================================================================
 static void _etm4CB( struct RunTime *r, struct TRACECPUState *cpu )
 
 /* ETM4 trace callback. Unlike ETM3.5 an atom is not one instruction but a run of instructions up */
@@ -1230,36 +1389,12 @@ static void _etm4CB( struct RunTime *r, struct TRACECPUState *cpu )
             /* Exception packet: this is the address it returns to */
             DBG_OUT( "EXCEPTION, returns to %08x" EOL, cpu->addr );
             _etm4Exception( r, cpu->addr );
-        }
-        else if ( r->op.etm4ExPending )
-        {
-            /* Start of the exception handler: a call from where it returns to */
-            DBG_OUT( "HANDLER %08x" EOL, cpu->addr );
-            r->op.etm4ExPending = false;
-            _callEvent( r, r->op.etm4ExRetAddr, cpu->addr, NULL );
-            r->op.workingAddr = cpu->addr;
+            r->op.etm4ExReturn = false;
         }
         else
         {
-            uint32_t popped = 0;
-
-            if ( r->op.etm4Pending )
-            {
-                /* Destination of the last indirect branch */
-                popped = _etm4Resolve( r, cpu->addr );
-            }
-
-            if ( ( r->op.etm4ExReturn ) && ( !popped ) )
-            {
-                /* Exception return without a return instruction seen: close the exception's call */
-                _returnEvent( r, cpu->addr, true );
-            }
-
-            r->op.workingAddr = cpu->addr;
-            DBG_OUT( "A:%08x" EOL, cpu->addr );
+            _etm4Address( r, cpu->addr );
         }
-
-        r->op.etm4ExReturn = false;
     }
 
     if ( _changed( cpu, EV_CH_ENATOMS ) )
@@ -1271,7 +1406,11 @@ static void _etm4CB( struct RunTime *r, struct TRACECPUState *cpu )
 
         while ( n-- )
         {
-            _etm4Atom( r, disposition & 1 );
+            if ( !_etm4AtomQuick( r, disposition & 1 ) )
+            {
+                _etm4Atom( r, disposition & 1 );
+            }
+
             disposition >>= 1;
         }
     }
@@ -1288,6 +1427,42 @@ static void _traceCB( void *d )
     static uint32_t disposition    = 0;
     static uint32_t deferredCycles = 0;
     uint32_t cycleBudget           = 0;
+
+    if ( ( r->sampling ) && ( r->options->tProtocol == TRACE_PROT_ETM4 ) )
+    {
+        /* ETM4, running: nearly every message is just atoms or just an address. Those two */
+        /* are taken here; what is done is the same as on the general way below.           */
+        const uint32_t ch = cpu->changeRecord;
+
+        if ( ch == ( 1u << EV_CH_ENATOMS ) )
+        {
+            uint32_t n = cpu->eatoms + cpu->natoms;
+            uint32_t disp = cpu->disposition;
+
+            cpu->changeRecord = 0;
+            r->op.lasttstamp = cpu->instCount;
+
+            while ( n-- )
+            {
+                if ( !_etm4AtomQuick( r, disp & 1 ) )
+                {
+                    _etm4Atom( r, disp & 1 );
+                }
+
+                disp >>= 1;
+            }
+
+            return;
+        }
+
+        if ( ch == ( 1u << EV_CH_ADDRESS ) )
+        {
+            cpu->changeRecord = 0;
+            r->op.lasttstamp = cpu->instCount;
+            _etm4Address( r, cpu->addr );
+            return;
+        }
+    }
 
     /* This routine gets called when valid data are available */
     /* if these are the first data, then reset counters etc.  */

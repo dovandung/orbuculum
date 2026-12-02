@@ -1088,6 +1088,189 @@ static bool _pumpAction( struct TRACEDecoderEngine *e, struct TRACECPUState *cpu
 }
 // ====================================================================================================
 
+/* One payload byte in the fast path: what _pumpAction does with every byte before it looks at its state */
+#define FAST_PAYLOAD(x) { if ( ( ( x ) == 0x05 ) && ( j->asyncCount == 1 ) ) { cpu->overflows++; } j->asyncCount = ( x ) ? 0 : j->asyncCount + 1; }
+
+static void _pumpActionBlock( struct TRACEDecoderEngine *e, struct TRACECPUState *cpu, const uint8_t *buf, int len,
+                              void ( *cb )( void *d ), void *d )
+
+/* Pump a buffer into the protocol decoder. Nearly all of a trace is a handful of packets: atoms in  */
+/* formats 1 to 3, and addresses as exact match, short or 32 bit long. Those are decoded here when   */
+/* the decoder is idle and synchronised and the whole packet is in the buffer, without the state     */
+/* machine, one function call per byte and the debug text. Everything else goes through _pumpAction, */
+/* and so does every byte when debug reporting is on. The result is the same either way.             */
+
+{
+    struct ETM4DecodeState *j = ( struct ETM4DecodeState * )e;
+    const uint8_t *const end = buf + len;
+
+    while ( buf < end )
+    {
+        const uint8_t c = *buf;
+
+        if ( ( j->p == TRACE_IDLE ) && ( j->rxedISYNC ) && ( !cpu->report ) )
+        {
+            switch ( c )
+            {
+                case 0b11110110 ... 0b11110111: /* Atom Format 1 */
+                    j->asyncCount = 0;
+                    cpu->eatoms = ( 0 != ( c & 1 ) );
+                    cpu->natoms = !cpu->eatoms;
+                    cpu->instCount += 1;
+                    cpu->disposition = c & 1;
+                    buf++;
+
+                    if ( cpu->addr != ADDRESS_UNKNOWN )
+                    {
+                        _stateChange( cpu, EV_CH_ENATOMS );
+                        cb( d );
+                    }
+
+                    continue;
+
+                case 0b11011000 ... 0b11011011: /* Atom Format 2 */
+                    j->asyncCount = 0;
+                    cpu->eatoms = ( 0 != ( c & 2 ) ) + ( 0 != ( c & 1 ) );
+                    cpu->natoms = 2 - cpu->eatoms;
+                    cpu->instCount += 2;
+                    cpu->disposition = c & 3;
+                    buf++;
+
+                    if ( cpu->addr != ADDRESS_UNKNOWN )
+                    {
+                        _stateChange( cpu, EV_CH_ENATOMS );
+                        cb( d );
+                    }
+
+                    continue;
+
+                case 0b11111000 ... 0b11111111: /* Atom Format 3 */
+                    j->asyncCount = 0;
+                    cpu->eatoms = ( 0 != ( c & 1 ) ) + ( 0 != ( c & 2 ) ) + ( 0 != ( c & 4 ) );
+                    cpu->natoms = 3 - cpu->eatoms;
+                    cpu->instCount += 3;
+                    cpu->disposition = c & 7;
+                    buf++;
+
+                    if ( cpu->addr != ADDRESS_UNKNOWN )
+                    {
+                        _stateChange( cpu, EV_CH_ENATOMS );
+                        cb( d );
+                    }
+
+                    continue;
+
+                case 0b10010000 ... 0b10010010: /* Exact Match Address (0b10010011 is reserved: the slow way) */
+                    j->asyncCount = 0;
+                    cpu->addr = j->q[c & 0x03].addr;
+                    _stateChange( cpu, EV_CH_ADDRESS );
+                    _stackQ( j );
+                    j->q[0].addr = cpu->addr;
+                    buf++;
+                    cb( d );
+                    continue;
+
+                case 0b10010101: /* Short address, IS0 */
+                case 0b10010110: /* Short address, IS1 */
+                    if ( end - buf < 3 )
+                    {
+                        break;
+                    }
+
+                    {
+                        const int idx = ( c == 0b10010101 ) ? 2 : 1;
+                        uint8_t b = buf[1];
+                        j->asyncCount = 0;
+                        _stackQ( j );
+                        FAST_PAYLOAD( b );
+                        j->q[0].addr = ( j->q[0].addr & ~( 0x7f << idx ) ) | ( ( b & 0x7f ) << ( idx ) );
+                        buf += 2;
+
+                        if ( b & 0x80 )
+                        {
+                            b = *buf++;
+                            FAST_PAYLOAD( b );
+                            j->q[0].addr = ( j->q[0].addr & ~( 0xff << ( idx + 7 ) ) ) |  ( ( b & 0xff ) << ( idx + 7 ) );
+                            j->idx = idx + 15;
+                        }
+                        else
+                        {
+                            j->idx = idx + 7;
+                        }
+
+                        cpu->addr = j->q[0].addr;
+                        _stateChange( cpu, EV_CH_ADDRESS );
+                        cb( d );
+                    }
+
+                    continue;
+
+                case 0b10011010: /* Long address, 32 bit, IS0 */
+                case 0b10011011: /* Long address, 32 bit, IS1 */
+                    if ( end - buf < 5 )
+                    {
+                        break;
+                    }
+
+                    {
+                        const bool is0 = ( c == 0b10011010 );
+                        const int idx = is0 ? 2 : 1;
+                        uint8_t b;
+                        j->asyncCount = 0;
+                        j->haveContext = false;
+                        _stackQ( j );
+                        j->q[0].inst = is0 ? IS0 : IS1;
+                        j->q[0].addr &= is0 ? 0xFFFFFFFC : 0xFFFFFFFE;
+
+                        b = buf[1];
+                        FAST_PAYLOAD( b );
+                        j->q[0].addr = ( j->q[0].addr & ( ~( 0x7F << idx ) ) ) | ( ( b & 0x7f ) << ( idx ) );
+
+                        b = buf[2];
+                        FAST_PAYLOAD( b );
+
+                        if ( is0 )
+                        {
+                            j->q[0].addr = ( j->q[0].addr & ( ~( 0x7F << 9 ) ) ) | ( ( b & 0x7f ) << ( 9 ) );
+                        }
+                        else
+                        {
+                            j->q[0].addr = ( j->q[0].addr & ( ~( 0xFF << 8 ) ) ) | ( ( b & 0xFf ) << ( 8 ) );
+                        }
+
+                        b = buf[3];
+                        FAST_PAYLOAD( b );
+                        j->q[0].addr = ( j->q[0].addr & ( ~( 0xFF << 16 ) ) ) | ( ( b & 0xFf ) << ( 16 ) );
+
+                        b = buf[4];
+                        FAST_PAYLOAD( b );
+                        j->q[0].addr = ( j->q[0].addr & ( ~( 0xFF << 24 ) ) ) | ( ( b & 0xFf ) << ( 24 ) );
+
+                        j->idx = 32;
+                        buf += 5;
+                        cpu->addr = j->q[0].addr;
+                        _stateChange( cpu, EV_CH_ADDRESS );
+                        cb( d );
+                    }
+
+                    continue;
+
+                default:
+                    break;
+            }
+        }
+
+        buf++;
+
+        if ( _pumpAction( e, cpu, c ) )
+        {
+            cb( d );
+        }
+    }
+}
+
+// ====================================================================================================
+
 static void _pumpDestroy( struct TRACEDecoderEngine *e )
 
 {
@@ -1136,6 +1319,7 @@ struct TRACEDecoderEngine *ETM4DecoderPumpCreate( void )
 
     struct TRACEDecoderEngine *e = ( struct TRACEDecoderEngine * )calloc( 1, sizeof( struct ETM4DecodeState ) );
     e->action    = _pumpAction;
+    e->actionBlock = _pumpActionBlock;
     e->destroy   = _pumpDestroy;
     e->synced    = _synced;
     e->forceSync = _forceSync;
