@@ -48,11 +48,7 @@ jobs:
       # Newer GCC warns about code in the bundled libdwarf, which is built with -Werror.
       # Optimised x64 build: -O3 (meson's default is an unoptimised debug build), for any x86-64 CPU
       # with SSE4.2/POPCNT (x86-64-v2, about 2009 onwards).
-      # The tools' own library (liborb) is linked into each program instead of being a DLL: with the
-      # decoder in a DLL and its callback in the program, orbprofile decoded ETM4 trace at half the
-      # speed on Windows (measured on a build machine: 56 MB/s with the DLL, 108 MB/s without).
-      # libdwarf stays a DLL: linked statically, one of its internal names clashes with orbmortem.
-      - run: "export PKG_CONFIG_PATH=`realpath ../libusb/install/lib/pkgconfig` && meson setup ./build --prefix A:/ -Dwerror=false -Dlibdwarf:werror=false --buildtype=release -Ddefault_library=static -Dlibdwarf:default_library=shared -Dc_args='-march=x86-64-v2 -mtune=generic'"
+      - run: "export PKG_CONFIG_PATH=`realpath ../libusb/install/lib/pkgconfig` && meson setup ./build --prefix A:/ -Dwerror=false -Dlibdwarf:werror=false --buildtype=release -Dc_args='-march=x86-64-v2 -mtune=generic'"
         working-directory: ./orbuculum
       - run: ninja -C ./build
         working-directory: ./orbuculum

@@ -2765,7 +2765,7 @@ int main( int argc, char *argv[] )
         _r.rootFn = NO_FUNCTION;
     }
 
-    TRACEDecoderInit( &_r.i, _r.options->tProtocol, !_r.options->noaltAddr, genericsReport );
+    TRACEDecoderInit( &_r.i, _r.options->tProtocol, !_r.options->noaltAddr, NULL );
     OFLOWInit( &_r.c );
 
     bool processThreadStarted = false;

@@ -165,7 +165,17 @@ void TRACEDecoderInit( struct TRACEDecoder *i, enum TRACEprotocol protocol, bool
     i->cpu.cycleCount = COUNT_UNKNOWN;
     /* The decoders report at debug level only, and build the text for every byte they are given. */
     /* When that would be thrown away (the standard reporter, below debug level) don't call it.   */
-    i->cpu.report = ( ( report == genericsReport ) && ( genericsGetReportLevel() < V_DEBUG ) ) ? NULL : report;
+    /* The standard reporter is asked for with NULL. Its address is no way to tell: seen from a  */
+    /* program that uses this code as a DLL (Windows) it is another one than seen from in here, */
+    /* so the comparison never held there and the fast paths of the decoders were never used.   */
+    const bool standard = ( !report ) || ( report == genericsReport );
+
+    if ( !report )
+    {
+        report = genericsReport;
+    }
+
+    i->cpu.report = ( ( standard ) && ( genericsGetReportLevel() < V_DEBUG ) ) ? NULL : report;
     i->protocol = protocol;
 
     i->engine = _engine[ protocol ]();
