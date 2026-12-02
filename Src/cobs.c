@@ -141,6 +141,28 @@ void COBSPump( struct COBS *t, const uint8_t *incoming, int len,
                 break;
 
             case COBS_RXING: // -------------------------------------------------------------------
+                if ( t->intervalCount > 2 )
+                {
+                    /* The next intervalCount-1 bytes are data. Take as many of them as are here in one */
+                    /* go, when none is a sync and the frame has room: the same as byte by byte below.  */
+                    unsigned int n = t->intervalCount - 1;
+
+                    if ( n > len - rlen )
+                    {
+                        n = len - rlen;
+                    }
+
+                    if ( ( n > 1 ) && ( t->f.len + n <= COBS_MAX_PACKET_LEN + 1 ) && ( !memchr( fp, COBS_SYNC_CHAR, n ) ) )
+                    {
+                        memcpy( &t->f.d[t->f.len], fp, n );
+                        t->f.len += n;
+                        t->intervalCount -= n;
+                        rlen += n - 1;
+                        fp += n - 1;
+                        break;
+                    }
+                }
+
                 t->intervalCount--;
 
                 if ( !t->intervalCount )
