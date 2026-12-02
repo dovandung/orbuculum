@@ -168,18 +168,11 @@ static void _stackQ( struct ETM4DecodeState *j )
 
 static void _addCycles( struct TRACECPUState *cpu, uint64_t n )
 
-/* Cycle count packets report the cycles since the previous one */
+/* A cycle count packet gives the cycles since the previous one. cycleCount holds the count of  */
+/* this packet only (as in ETM3.5): whoever wants a total adds them up as the packets come.     */
 
 {
-    if ( cpu->cycleCount == COUNT_UNKNOWN )
-    {
-        cpu->cycleCount = n;
-    }
-    else
-    {
-        cpu->cycleCount += n;
-    }
-
+    cpu->cycleCount = n;
     _stateChange( cpu, EV_CH_CYCLECOUNT );
 }
 

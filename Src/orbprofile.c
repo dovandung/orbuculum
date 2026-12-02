@@ -1529,7 +1529,8 @@ static __attribute__( ( noinline ) ) void _traceCBGeneral( struct RunTime *r )
     /* Pull changes introduced by this event ============================== */
 
     /* Cycle count packets (cycle accurate trace) report cycles not covered by P-headers */
-    if ( ( _changed( cpu, EV_CH_CYCLECOUNT ) ) && ( r->sampling ) )
+    /* cycleCount is the count of this one packet; a packet can also say the count is not known */
+    if ( ( _changed( cpu, EV_CH_CYCLECOUNT ) ) && ( r->sampling ) && ( cpu->cycleCount != COUNT_UNKNOWN ) )
     {
         r->pendingCycles += cpu->cycleCount;
         r->packetCycles  += cpu->cycleCount;
@@ -2990,8 +2991,8 @@ int main( int argc, char *argv[] )
     }
 
     /* Data are collected, now process and report */
-    genericsReport( V_INFO, "Received %d raw sample bytes, %ld function changes, %ld distinct addresses" EOL,
-                    _r.intervalBytes, HASH_COUNT( _r.subhead ), HASH_COUNT( _r.insthead ) );
+    genericsReport( V_INFO, "Received %" PRIu64 " raw sample bytes, %u function changes, %u distinct addresses" EOL,
+                    _r.intervalBytes, ( unsigned )HASH_COUNT( _r.subhead ), ( unsigned )HASH_COUNT( _r.insthead ) );
 
     if ( _r.droppedBytes )
     {
